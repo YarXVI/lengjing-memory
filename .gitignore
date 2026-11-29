@@ -10,6 +10,7 @@ scripts/
 *.md
 !README.md
 !NOTICE.md
+!MODELS.md
 
 # eval/ 里的历史评测夹具（含调试语料）
 eval/
