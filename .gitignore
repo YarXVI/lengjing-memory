@@ -12,8 +12,12 @@ scripts/
 !NOTICE.md
 !MODELS.md
 
-# eval/ 里的历史评测夹具（含调试语料）
-eval/
+# eval/ 里只有测试夹具需要入库（其余是一次性诊断脚本，含调试语料）
+eval/*
+!eval/heldout-facts.json
+!eval/heldout-v4.json
+!eval/heldout-v5.json
+!eval/dedup-bench.mjs
 
 # 运行时：只有 14.8MB 的 wasm 不入库（首次使用按 sha256 下载）；
 # 其余 runtime/ort/*.js 必须入库 —— src/assets.js 的 RUNTIME_JS_FILES 把它们当**必需项**，
