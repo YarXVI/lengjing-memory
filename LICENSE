@@ -1,0 +1,36 @@
+MIT License
+
+Copyright (c) 2026 dsh-plugin-companion-memory contributors
+
+----------------------------------------------------------------------
+关于本文件（选择依据，不要删）：
+
+仓库内**没有**找到本插件自身许可证的明确声明——`NOTICE.md` 第 4 节只写「本插件代码
+（含 src/、index.js、client.js）遵循插件仓库自身许可」，没有给出许可证名；`README.md`
+与 `package.json`（本次修复前）也都没有 license 字段。在无明确声明的前提下，此处按
+最常用的 MIT 许可授权，**不臆造更严格的条款**。
+
+若本文件与 `NOTICE.md` 冲突，**以 NOTICE.md 为准**。
+
+第三方组件不归本许可涵盖：内置嵌入模型 BAAI/bge-small-zh-v1.5（MIT，版权归北京智源
+人工智能研究院）、onnxruntime-web 1.31.1（MIT，版权归 Microsoft）以及精排模型等，
+其许可与版权见 `NOTICE.md` 与 `THIRD-PARTY-LICENSES/`。
+----------------------------------------------------------------------
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

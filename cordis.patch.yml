@@ -1,0 +1,11 @@
+# 求索骑士团系列插件。显示名（仅显示）：棱镜（LengJing）。
+# dataDir 留空 = <DSH 安装目录同级>/DSHQK/LengJing（首装自动创建；v0.6.5 之前的
+# ~/.dsh/companion-memory 老库会按 id 合并迁入，旧目录保留作回滚）。
+- insert:
+    - id: companion-memory
+      name: dsh-plugin-companion-memory
+      config:
+        enabled: true
+        dataDir: ""
+        memoryBudgetTokens: 1200
+        autoIngest: true

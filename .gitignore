@@ -1,0 +1,45 @@
+# 模型与打包产物（体积大、可重新下载，不入库 —— 下载方法见 README 的「模型与运行时」一节）
+models/
+dist/
+assets/
+
+# 诊断/实验脚本（一次性分析用，含调试语料；插件运行不依赖，不入库）
+scripts/
+
+# 内部调试报告（含开发集语料引用与实验记录，不属于发布内容）
+*.md
+!README.md
+!NOTICE.md
+
+# eval/ 里的历史评测夹具（含调试语料）
+eval/
+
+# 运行时：只有 14.8MB 的 wasm 不入库（首次使用按 sha256 下载）；
+# 其余 runtime/ort/*.js 必须入库 —— src/assets.js 的 RUNTIME_JS_FILES 把它们当**必需项**，
+# 缺了 ort JS 会让本地嵌入与精排静默不可用（download 清单里只有 wasm，补不回来）。
+runtime/**/*.wasm
+
+# 调试与临时产物
+debug/
+*.tmp
+*.bak
+*.bak-*
+.bak-*
+
+# 本地临时探针（个人用，不入库；test/ 下的测试资产要保留）
+.dbg-*.mjs
+.probe-*.mjs
+.debug-plugin.mjs
+.smoke.mjs
+tmp-dbg.mjs
+
+# 大图与截图
+*.png
+
+# 数据目录（绝不应该在仓库里）
+items.jsonl
+access.jsonl
+migration.json
+
+# 冻结副本（评测用，体积含模型 junction，不入库）
+frozen-*/

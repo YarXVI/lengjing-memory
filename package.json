@@ -1,0 +1,41 @@
+{
+  "name": "dsh-plugin-companion-memory",
+  "version": "0.9.7",
+  "private": false,
+  "type": "module",
+  "description": "DSH companion memory: layered memory + context budget for long-term companion agents.",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src/",
+    "runtime/",
+    "cordis.patch.yml",
+    "README.md",
+    "NOTICE.md",
+    "LICENSE",
+    "THIRD-PARTY-LICENSES/"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js && node test/client-smoke.mjs",
+    "test:client": "node test/client-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}
