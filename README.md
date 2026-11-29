@@ -24,8 +24,15 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 
 **A. 让插件自己下（默认行为）**
 
-首次用到本地嵌入时，`src/assets.js` 会自动把这些文件下载到 `<dataDir>/assets/` 下，
-逐个校验 sha256（清单见 `src/assets.js` 的 `DEFAULT_MODEL` / `DEFAULT_RUNTIME`）。
+**插件加载后约 2 秒**就会主动去取模型与运行时（不需要等到第一次检索），
+文件落到 `<dataDir>/assets/` 下并逐个校验 sha256（清单见 `src/assets.js` 的
+`DEFAULT_MODEL` / `DEFAULT_RUNTIME`）。
+
+> 为什么是「启动就下」而不是「用到才下」：懒加载路径（第一次检索/补向量）在若干场景下
+> 根本不会触发（库是空的、嵌入被关掉、来源解析到 NPU），结果是「装了插件、模型一直没下，
+> 一直用纯词面检索却没有任何提示」。启动自举是这个静默降级的出口。
+> 下载失败只记日志，不影响插件可用性；下次启动会重试。
+
 默认走国内镜像 `hf-mirror.com` + `cdn.jsdelivr.net`，可用配置覆盖：
 
 ```jsonc
@@ -43,10 +50,11 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 
 ### 3. 可选：精排模型
 
-`rerankEnabled: true`（默认）时会用到 `bge-reranker-base`（MIT 许可，约 266 MB）。
-它**不在仓库里**，默认也不自动下载（评测配置里由 `BRIDGE_CFG` 打开精排时才会去取）。
-缓存位置为**用户级共享目录** `<legacy 库>/assets/models/bge-reranker-base`
-（多个数据目录共用一份，避免每个库复制一份）。
+`rerankEnabled: true`（默认）时会用到 `bge-reranker-base`（MIT 许可，约 296 MB）。
+它**不在仓库里**，且**不参与启动自举**（体积太大，不该让每个新用户一装就下 296MB）；
+只在第一次真正需要精排时按需拉取。缓存位置为**用户级共享目录**
+`<legacy 库>/assets/models/bge-reranker-base`（多个数据目录共用一份）。
+想完全避开它就把 `rerankEnabled` 设 false（会退化为纯向量 + 词面排序）。
 
 需要时手工放置，或用：
 
@@ -58,7 +66,7 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 ### 4. 自检
 
 ```bash
-node --test test/*.test.js      # 期望 723 pass / 1 skip / 0 fail
+node --test test/*.test.js      # 期望 725 pass / 2 skip / 0 fail（干净检出、无模型）
 node test/client-smoke.mjs      # 期望 CLIENT_SMOKE_OK
 ```
 

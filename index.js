@@ -1394,6 +1394,25 @@ export function apply(ctx, rawConfig) {
   }
   // P1: 启动后后台补齐向量（顺带预热嵌入槽位）。端点从 dsh-npu 设置实时解析，不写死。
   ready.then(() => { scheduleBackfillEmbeddings(1500) })
+  // v0.9.8（首次运行自举）：**启动时主动确保本地模型与运行时就绪**。
+  //
+  // 病灶（实测，干净检出 + 无模型）：原先只有 scheduleBackfillEmbeddings →
+  // getEmbedder({ warm: true }) 这一条链会走到 ensureLocalAssets（= 触发下载）。
+  // 而这条链在 embedEnabled=false、或库是空的（没有待补向量的条目）、或
+  // 嵌入来源解析到 NPU 时**根本不会执行** —— 结果就是「装了插件、模型一直没下载」，
+  // 用户以为装了却一直在用纯词面检索，而这个降级**没有任何提示**。
+  //
+  // 现在：只要没关掉自动下载，启动后 2 秒就主动去解析/下载一次资产（幂等：已就绪则秒返回）。
+  // 这样做的前提是 assetsAutoDownload !== false —— 离线环境把它设 false 即可完全静默。
+  if (cfg.assetsAutoDownload !== false && cfg.embedEnabled) {
+    ready.then(() => {
+      setTimeout(() => {
+        // 不 await：下载可能耗时较久（24MB 模型 + 15MB wasm），不能阻塞任何东西。
+        // 失败只记日志 —— 与「按需懒加载」的既有降级路径一致。
+        try { ensureLocalAssets(false).catch(() => {}) } catch {}
+      }, 2000).unref?.()
+    })
+  }
   // P6: 开了精排就后台预热（首次要加载 280MB 模型，别把第一次查询卡在超时上）。
   if (cfg.rerankEnabled) {
     ready.then(() => {

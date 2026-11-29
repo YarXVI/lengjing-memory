@@ -68,7 +68,18 @@ async function readItems(dir) {
   }
 }
 
-test('P4: 内置小模型建向量后，换说法也能检索到', async () => {
+// v0.9.8：模型不随仓库分发（见 README）。缺模型时这条会白等 30 秒再失败 ——
+// 它等的是真实 512 维向量，没有模型就永远拿不到。所以按「有没有模型」决定 skip。
+// 用顶层 await + 动态 import 判（ESM 里没有 require）。
+const { locateAssets: locateAssetsForSkip } = await import('../src/assets.js')
+const HAS_LOCAL_MODEL = (() => {
+  try {
+    const pluginDir = new URL('..', import.meta.url).pathname.replace(/^\//u, '')
+    return Boolean(locateAssetsForSkip({ pluginDir }).ok)
+  } catch { return false }
+})()
+
+test('P4: 内置小模型建向量后，换说法也能检索到', { skip: !HAS_LOCAL_MODEL && '干净检出未附带本地模型（见 README）' }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cm-p4-'))
   try {
     const ctx = mockCtx()
