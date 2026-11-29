@@ -12,6 +12,16 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
+import { locateAssets } from '../src/assets.js'
+import { fileURLToPath } from 'node:url'
+
+// v0.9.9（缺模型立刻报，不要干等）：这条测试的真实形态是「灌 520 条 → 等向量补齐」，
+// 没有本地模型时它会先白等 6 秒（模型加载）再白等 30 秒（向量补齐），最后才失败。
+// 判据是「活跃条目必须都有向量」—— 没有模型就永远拿不到向量，所以正确做法是**立刻 skip**。
+const PLUGIN_DIR_FOR_SKIP = fileURLToPath(new URL('..', import.meta.url))
+const HAS_LOCAL_MODEL_FOR_SKIP = (() => {
+  try { return Boolean(locateAssets({ pluginDir: PLUGIN_DIR_FOR_SKIP }).ok) } catch { return false }
+})()
 
 function makeCtx() {
   const handlers = new Map()
@@ -33,7 +43,7 @@ function makeCtx() {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-test('v0.7.1 向量完整性：灌入超过旧队列上限（500）的条目后，所有活跃条目都应有向量', async () => {
+test('v0.7.1 向量完整性：灌入超过旧队列上限（500）的条目后，所有活跃条目都应有向量', { skip: !HAS_LOCAL_MODEL_FOR_SKIP && '干净检出未附带本地模型（见 README）' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cm-vecint-'))
   try {
     const ctx = makeCtx()

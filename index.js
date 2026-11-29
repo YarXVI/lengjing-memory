@@ -1408,8 +1408,30 @@ export function apply(ctx, rawConfig) {
     ready.then(() => {
       setTimeout(() => {
         // 不 await：下载可能耗时较久（24MB 模型 + 15MB wasm），不能阻塞任何东西。
-        // 失败只记日志 —— 与「按需懒加载」的既有降级路径一致。
-        try { ensureLocalAssets(false).catch(() => {}) } catch {}
+        try {
+          ensureLocalAssets(false).then((r) => {
+            // v0.9.9：**缺模型必须显式说清楚**，不能只有一行 dlog。
+            // 判据：用户开了嵌入（走进这个分支就说明开了），但资产没就绪 →
+            // 插件当前跑的是降级路径，用户有权知道，并且知道怎么修。
+            if (r && r.ok) return
+            const missing = (r && r.missing) || []
+            log.warn(
+              '[companion-memory] 本地嵌入模型不可用，当前只能走纯词面检索（向量召回与精排都会失效）。' +
+              ' 缺失：' + (missing.length ? missing.join(', ') : String((r && r.reason) || 'unknown')) +
+              '。把模型放到 <插件目录>/models/ 或 <dataDir>/assets/ 下，或允许联网自动下载（assetsAutoDownload）。' +
+              ' 准备步骤见 README「从干净检出运行」。'
+            )
+            dlog('assets-unavailable', {
+              reason: String((r && r.reason) || ''),
+              missing: missing.slice(0, 8),
+              autoDownload: cfg.assetsAutoDownload !== false,
+            })
+          }).catch((err) => {
+            log.warn('[companion-memory] 本地嵌入模型准备失败：' + String((err && err.message) || err).slice(0, 200))
+          })
+        } catch (err) {
+          log.warn('[companion-memory] 本地嵌入模型准备失败：' + String((err && err.message) || err).slice(0, 200))
+        }
       }, 2000).unref?.()
     })
   }
@@ -1938,14 +1960,42 @@ export function apply(ctx, rawConfig) {
             total: { type: 'integer' },
             active: { type: 'integer' },
             byType: { type: 'object' },
+            // v0.9.9（缺模型必须显式）：把「嵌入能力是否可用」透出来。
+            // 本插件围绕模型构建，没有模型时向量召回与精排全部失效 —— 这必须能被自查，
+            // 而不是让用户以为一切正常（旧实现遇到模型缺失只 return null，零提示）。
+            embedding: {
+              type: 'object',
+              properties: {
+                enabled: { type: 'boolean' },
+                available: { type: 'boolean' },
+                source: { type: 'string' },
+                code: { type: 'string' },
+                detail: { type: 'string' },
+              },
+            },
           },
-          required: ['total', 'active', 'byType'],
+          required: ['total', 'active', 'byType', 'embedding'],
           additionalProperties: false,
         },
         async execute() {
           await ready
           const s = store.stats()
-          return { total: s.total, active: s.active, byType: s.byType || {} }
+          // 嵌入能力：enabled=配置开没开；available=此刻能否真的拿到向量。
+          // code/detail 在不可用时说明原因（MODEL_MISSING / MODEL_UNAVAILABLE / LOCAL_MODEL_DISABLED）
+          const enabled = cfg.embedEnabled !== false
+          const unavailable = lastEmbedUnavailable
+          return {
+            total: s.total,
+            active: s.active,
+            byType: s.byType || {},
+            embedding: {
+              enabled,
+              available: enabled && !unavailable,
+              source: lastEmbedTarget ? String(lastEmbedTarget.source || '') : '',
+              code: enabled && unavailable ? String(unavailable.code || '') : '',
+              detail: enabled && unavailable ? String(unavailable.detail || '') : '',
+            },
+          }
         },
       }),
       makeTool({
@@ -2521,9 +2571,23 @@ export function apply(ctx, rawConfig) {
         } catch { return null }
       }
       const localTarget = async () => {
-        if (cfg.localModelEnabled === false) return null
+        if (cfg.localModelEnabled === false) {
+          lastEmbedUnavailable = { code: 'LOCAL_MODEL_DISABLED', detail: 'localModelEnabled=false（用户主动关闭，不是故障）' }
+          return null
+        }
         const assets = await ensureLocalAssets(options.warm === true)
-        if (!assets || !assets.ok) return null
+        if (!assets || !assets.ok) {
+          // v0.9.9：**记下缺失原因**。此前这里直接 return null，上层无从得知
+          // 「是用户关了」还是「模型没下到 / 下载失败」，只能一律静默降级纯词面。
+          lastEmbedUnavailable = {
+            code: assets && assets.reason === 'auto-download disabled' ? 'MODEL_MISSING' : 'MODEL_UNAVAILABLE',
+            detail: String((assets && (assets.reason || (assets.missing || []).join(','))) || 'assets unavailable').slice(0, 200),
+            missing: (assets && assets.missing) || [],
+            at: Date.now(),
+          }
+          return null
+        }
+        lastEmbedUnavailable = null
         return { kind: 'local', modelDir: assets.modelDir, runtimeDir: assets.runtimeDir, ready: true, source: 'local', minSim: cfg.embedMinSimLocal, queryPrefix: DEFAULT_MODEL.queryPrefix }
       }
       // 默认档：只用内置小模型。不探测、不预热 NPU（用户没开就不该占用 NPU）。
@@ -2540,6 +2604,19 @@ export function apply(ctx, rawConfig) {
       return npu
     }
 
+    /**
+     * v0.9.9（缺模型必须显式）：最近一次「拿不到嵌入能力」的结构化原因。
+     *
+     * 病灶：本插件是**围绕模型**建的（向量召回 + 精排），没有模型就等于退化成一个
+     * 很弱的词面检索器。旧实现遇到「模型没下到」直接 return null，上层只能看到
+     * 「这次没有向量」，既分不清「用户关了」还是「环境坏了」，也没有任何用户可见提示 ——
+     * 用户以为装了就在工作，其实一直在跑降级路径。
+     *
+     * 现在把原因记下来，由 ① 启动自举告警 ② 面板状态 ③ 工具返回 三处消费。
+     * null = 能力可用（或尚未尝试）。
+     * @type {{code: string, detail: string, missing?: string[], at: number}|null}
+     */
+    let lastEmbedUnavailable = null
     let embedderCache = null
     let embedderKey = ''
     let warmEmbedderCache = null
@@ -6229,6 +6306,12 @@ export function apply(ctx, rawConfig) {
               ? 'auto'
               : 'local',
         npuAvailable: npuAvailability,
+        // v0.9.9（缺模型必须显式）：面板要能一眼看出「向量能力到底在不在」。
+        // 此前面板只显示 vectors: {built, total} —— 模型根本没下载时是 0/0，
+        // 和「库是空的」长得一模一样，用户无从区分。
+        unavailable: lastEmbedUnavailable
+          ? { code: String(lastEmbedUnavailable.code || ''), detail: String(lastEmbedUnavailable.detail || ''), at: lastEmbedUnavailable.at }
+          : null,
       }
     },
     // v0.9.0（面板运行态 S3）：精排 / 摘要 / 画像三组**运行态**字段。

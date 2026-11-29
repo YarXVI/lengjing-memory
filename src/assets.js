@@ -234,6 +234,9 @@ export function copyManifestAssets({ sourceAssetsDir, targetAssetsDir, logger = 
   return copied;
 }
 
+/** v0.9.9：准备资产的**整体**时间预算（不是单文件超时）。见 ensureAssets 里的说明。 */
+const DEFAULT_ASSETS_DEADLINE_MS = 45000
+
 async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch } = {}) {
   ensureDir(path.dirname(target));
   const tmp = target + "." + process.pid + "." + Date.now() + ".part";
@@ -294,16 +297,31 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
   }
 
   if (!autoDownload) {
-    return { ok: false, modelDir: null, runtimeDir: null, source: "unavailable", reason: "auto-download disabled", missing: existing.missing };
+    // v0.9.9：带上 code，上层据此区分「用户关了自动下载」与「下载失败」
+    return { ok: false, modelDir: null, runtimeDir: null, source: "unavailable", reason: "auto-download disabled", code: "MODEL_MISSING", missing: existing.missing };
   }
 
   const runtimeDir = path.join(dataDir, "assets", "runtime", "ort");
   const modelDir = path.join(dataDir, "assets", "models", DEFAULT_MODEL.name);
+  /**
+   * v0.9.9（缺模型要立刻报，不要干等）：给「准备资产」整体加一个上限。
+   *
+   * 病灶（实测，干净检出 + 无外网）：按文件逐个下载，每个 fetch 自带 timeoutMs
+   * （默认 120s）—— 5 个文件里前 2 个挂掉就已经 4 分钟，调用方（启动自举、
+   * 每次检索的懒加载）全都在空等。测试里表现为「727 项跑了十几分钟」。
+   *
+   * 现在：整体预算 DEFAULT_ASSETS_DEADLINE_MS（默认 45s），超了立刻返回失败并带上
+   * reason='assets deadline exceeded'，让上层马上能报「模型没准备好」，而不是等到
+   * 每个文件都各自超时。
+   */
+  const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, DEFAULT_ASSETS_DEADLINE_MS) : DEFAULT_ASSETS_DEADLINE_MS)
+  const overDeadline = () => Date.now() > deadline
   try {
     seedRuntimeJs({ pluginDir, targetRuntimeDir: runtimeDir });
 
     // 运行时 wasm（含校验）
     for (const file of DEFAULT_RUNTIME.files) {
+      if (overDeadline()) throw Object.assign(new Error("assets deadline exceeded"), { code: "ASSETS_DEADLINE_EXCEEDED" });
       const target = path.join(runtimeDir, file.name);
       const ok = statSize(target) === file.size && (!verify || (await sha256File(target)) === file.sha256);
       if (ok) continue;
@@ -316,6 +334,7 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
 
     // 模型文件（含校验）
     for (const file of DEFAULT_MODEL.files) {
+      if (overDeadline()) throw Object.assign(new Error("assets deadline exceeded"), { code: "ASSETS_DEADLINE_EXCEEDED" });
       const target = path.join(modelDir, file.name);
       const ok = statSize(target) === file.size && (!verify || (await sha256File(target)) === file.sha256);
       if (ok) continue;
@@ -333,6 +352,8 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
       runtimeDir: null,
       source: "unavailable",
       reason: String(error?.message || error),
+      // v0.9.9：把可识别的失败码透出来（上层据此区分「超时」与「下载失败」）
+      code: typeof error?.code === "string" ? error.code : "ASSETS_UNAVAILABLE",
       missing: [],
     };
   }
@@ -535,6 +556,8 @@ export async function ensureRerankModel(options = {}) {
       modelDir: null,
       source: "unavailable",
       reason: String(error?.message || error),
+      // v0.9.9：把可识别的失败码透出来（上层据此区分「超时」与「下载失败」）
+      code: typeof error?.code === "string" ? error.code : "ASSETS_UNAVAILABLE",
       missing: [],
     };
   }
