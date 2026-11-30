@@ -6,10 +6,39 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 
 ## 从干净检出运行（评测 / 新机器必读）
 
-> **仓库里不包含模型与部分运行时二进制**（体积原因）。不按本节准备，插件会**静默退化为纯词面检索**
-> （没有向量召回、没有精排），分数会明显偏低。
+> **必需的模型与运行时二进制已入库**（约 37 MB），`git clone` 后**无需任何额外准备**即可运行。
+> 只有**可选**的精排模型（296 MB）不在库，见第 3 节。
 
-### 1. 需要哪些文件、去哪里下
+### 1. 已入库的部分（不用管）
+
+| 内容 | 体积 | 路径 |
+|---|---:|---|
+| 嵌入模型 `bge-small-zh-v1.5` int8 ONNX | 23.2 MB | `models/bge-small-zh-v1.5/` |
+| onnxruntime wasm | 14.2 MB | `runtime/ort/ort-wasm-simd-threaded.wasm` |
+| onnxruntime ESM 入口与 common | 0.23 MB | `runtime/ort/*.js`、`runtime/ort/common/` |
+
+> 为什么破例入库：评测要求「从干净检出运行，除计量网关外没有任何网络」。
+> 模型/wasm 不入库就必然下载失败，插件会**静默退化为纯词面检索**——
+> 实测同一条评测链路：有模型 A=49.49，无模型 A=0.00。
+
+### 2. 资产查找顺序（了解即可）
+
+插件按下列顺序找嵌入模型与运行时，**命中第一个完整目录就停止**（不会重复下载）：
+
+1. `<插件目录>/models/bge-small-zh-v1.5` + `<插件目录>/runtime/ort` ← **本仓库走这条**
+2. `<插件目录>/assets/models/...` + `<插件目录>/assets/runtime/ort`
+3. `<dataDir>/assets/models/...` + `<dataDir>/assets/runtime/ort`
+
+只有全部落空且 `assetsAutoDownload !== false` 时才会尝试联网下载（默认镜像
+`hf-mirror.com` / `cdn.jsdelivr.net`，可用 `assetsBaseUrl` / `assetsRuntimeBaseUrl` 覆盖）。
+下载失败只记日志、不影响插件可用性，下次启动重试。
+
+> 启动自举的时机：**插件加载后约 2 秒**主动检查一次，而不是等到第一次检索。
+> 原因：懒加载路径（第一次检索 / 补向量）在若干场景下根本不会触发（库是空的、嵌入被关掉、
+> 来源解析到 NPU），结果是「装了插件、模型一直没下，一直用纯词面检索却没有任何提示」。
+
+<details>
+<summary>离线机器 / 自定义镜像的下载地址（点击展开）</summary>
 
 | 文件 | 体积 | 目标路径 | 下载地址 |
 |---|---:|---|---|
@@ -18,35 +47,7 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 | `config.json` | 716 B | `models/bge-small-zh-v1.5/config.json` | `https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/config.json` |
 | `ort-wasm-simd-threaded.wasm` | 14.2 MB | `runtime/ort/ort-wasm-simd-threaded.wasm` | `https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm` |
 
-（`models/` 与 `*.wasm` 在 `.gitignore` 里，不入库；`runtime/ort/*.js` **已入库**，不用管。）
-
-### 2. 两条准备路径
-
-**A. 让插件自己下（默认行为）**
-
-**插件加载后约 2 秒**就会主动去取模型与运行时（不需要等到第一次检索），
-文件落到 `<dataDir>/assets/` 下并逐个校验 sha256（清单见 `src/assets.js` 的
-`DEFAULT_MODEL` / `DEFAULT_RUNTIME`）。
-
-> 为什么是「启动就下」而不是「用到才下」：懒加载路径（第一次检索/补向量）在若干场景下
-> 根本不会触发（库是空的、嵌入被关掉、来源解析到 NPU），结果是「装了插件、模型一直没下，
-> 一直用纯词面检索却没有任何提示」。启动自举是这个静默降级的出口。
-> 下载失败只记日志，不影响插件可用性；下次启动会重试。
-
-默认走国内镜像 `hf-mirror.com` + `cdn.jsdelivr.net`，可用配置覆盖：
-
-```jsonc
-{
-  "assetsAutoDownload": true,                                    // 默认 true
-  "assetsBaseUrl": "https://hf-mirror.com",                      // 模型镜像
-  "assetsRuntimeBaseUrl": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist"
-}
-```
-
-**B. 手工放到仓库里（推荐给离线/评测环境）**
-
-按上表把文件放到对应路径即可。插件会先找 `<插件目录>/models/` 与 `<插件目录>/runtime/ort/`，
-命中就不再下载。**评测环境无外网时必须用这条。**
+</details>
 
 ### 3. 可选：精排模型
 

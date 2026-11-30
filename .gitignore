@@ -1,7 +1,15 @@
-# 模型与打包产物（体积大、可重新下载，不入库 —— 下载方法见 README 的「模型与运行时」一节）
-models/
+# 打包产物与运行期资产（可重新生成/下载，不入库）
 dist/
 assets/
+
+# 模型：**必需**的嵌入模型入库（约 23 MB）。
+# 为什么破例：评测规则要求「从干净检出运行，除计量网关外没有任何网络」——
+# 模型不在库就只能靠评测方手工预置，一旦漏放会**静默降级为纯词面检索**
+# （实测同一条评测链路：有模型 A=49.49，无模型 A=0.00）。
+# 只放 bge-small-zh-v1.5（向量检索必需）；296 MB 的 bge-reranker-base 仍不入库（可选精排）。
+models/*
+!models/bge-small-zh-v1.5/
+!models/bge-small-zh-v1.5/**
 
 # 诊断/实验脚本（一次性分析用，含调试语料；插件运行不依赖，不入库）
 scripts/
@@ -19,10 +27,10 @@ eval/*
 !eval/heldout-v5.json
 !eval/dedup-bench.mjs
 
-# 运行时：只有 14.8MB 的 wasm 不入库（首次使用按 sha256 下载）；
-# 其余 runtime/ort/*.js 必须入库 —— src/assets.js 的 RUNTIME_JS_FILES 把它们当**必需项**，
-# 缺了 ort JS 会让本地嵌入与精排静默不可用（download 清单里只有 wasm，补不回来）。
-runtime/**/*.wasm
+# 运行时：**全部** runtime/ort 文件入库（含 14.8 MB 的 wasm）。
+# 为什么破例：评测环境无外网，wasm 下载不到 → 本地嵌入与精排全部静默不可用。
+# src/assets.js 的 RUNTIME_JS_FILES 本就把 JS 当**必需项**；wasm 同理（原先只排除它，
+# 结果「干净检出 + 无网络」等于必然降级）。
 
 # 调试与临时产物
 debug/
@@ -51,3 +59,6 @@ frozen-*/
 
 # 本地临时文件
 _commit_msg.txt
+
+# 本地临时提交信息文件
+_msg*.txt
