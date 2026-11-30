@@ -44,7 +44,10 @@ export function tokenize(text) {
   };
   for (const match of normalized.matchAll(SCAN_RE)) {
     const chunk = match[0];
-    if (CJK_CHAR_RE.test(chunk[0])) {
+    // 修复：必须按**码点**取首字符。chunk[0] 取的是 UTF-16 code unit，
+    // 扩展 B 区汉字（U+20000+，代理对）会取到孤立高代理，CJK_CHAR_RE 不匹配 →
+    // 整个 CJK 片段落入拉丁分支，中文二元组分词静默失效。
+    if (CJK_CHAR_RE.test(Array.from(chunk)[0] || "")) {
       const chars = Array.from(chunk);
       if (chars.length === 1) push(chars[0]);
       else for (let i = 0; i + 1 < chars.length; i++) push(chars[i] + chars[i + 1]);

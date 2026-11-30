@@ -210,7 +210,10 @@ export function subjectOf(text) {
 
 const WEEKDAY_INDEX = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0 };
 const DEFAULT_HOURS = { 早上: 8, 上午: 9, 中午: 12, 下午: 14, 晚上: 20, 傍晚: 18, 凌晨: 5 };
-const HOUR_OF_DAY_RE = /(早上|上午|中午|下午|傍晚|晚上|凌晨)/u;
+// 修复：补充组合时段词（明早/今晚/明晚/今早/明儿早/明儿晚/夜里）。
+// 此前 gate 只认单时段词，parseExplicitClock 里「今晚十点/明早三点」的中文数字钟点
+// 被挡在门外，回退到时段默认值（20:00/08:00），显式钟点被静默吞掉。
+const HOUR_OF_DAY_RE = /(早上|上午|中午|下午|傍晚|晚上|凌晨|明早|今晚|明晚|今早|明儿早|明儿晚|夜里)/u;
 
 /**
  * 安全地构造本地时间：构造后回读年月日，与意图不符则返回 null。
@@ -355,7 +358,8 @@ function parseExplicitClock(text) {
 
 /** 按时段词把 12 小时制换算成 24 小时制（下午3点 → 15 点）。 */
 function applyMeridiem(text, clock) {
-  const isPm = /下午|傍晚|晚上|明晚|今晚|夜里/u.test(text);
+  // 修复「中午 + 显式钟点」：中午纳入 pm 判定（中午1点=13），但 12 点本身保持 12（中午12点=12:00）。
+  const isPm = /下午|傍晚|晚上|明晚|今晚|夜里|中午/u.test(text);
   let hour = Math.min(23, clock.hour);
   if (isPm && hour < 12) hour += 12;
   return { hour, minute: Math.min(59, clock.minute || 0) };
@@ -441,7 +445,8 @@ export function resolveEventAt(text, now = Date.now()) {
   const relMonth = value.match(/(上个?月|下下个?月|下个?月|这个月|本月)\s*(\d{1,2})\s*[日号]/u)
   if (relMonth) {
     const word = relMonth[1]
-    const off = /上个/u.test(word) ? -1 : /下下个?月/u.test(word) ? 2 : /下个/u.test(word) ? 1 : 0
+    // 与 resolveRelativeTime 分支 7 同源修复：词首判断，覆盖「下月/上月」省略形态。
+    const off = /^下下/u.test(word) ? 2 : /^下/u.test(word) ? 1 : /^上/u.test(word) ? -1 : 0
     const target = new Date(year, month - 1 + off, 1)
     const d = safeLocalDate(target.getFullYear(), target.getMonth(), Number(relMonth[2]))
     // 该月没有这一天 → 不猜（此前的 12-01 / 05-01 都是「进位」的产物）
@@ -595,7 +600,10 @@ export function resolveRelativeTime(text, now = Date.now()) {
   const relMonthDay = value.match(/(上个?月|下下个?月|下个?月|这个月|本月)\s*(\d{1,2})\s*[日号]/u);
   if (relMonthDay) {
     const word = relMonthDay[1];
-    const off = /上个/u.test(word) ? -1 : /下下个?月/u.test(word) ? 2 : /下个/u.test(word) ? 1 : 0;
+    // 「下月15号」/「上月15号」口语省略「个」字时，word 是「下月/上月」，
+    // 但 /下个/.test 会因缺「个」返回 false → off 恒 0 → 被解析成本月。
+    // 改按词首字判断，覆盖「个」省略形态。
+    const off = /^下下/u.test(word) ? 2 : /^下/u.test(word) ? 1 : /^上/u.test(word) ? -1 : 0;
     // 先按「1 号」定位目标年月（1 号一定存在，不会进位），再让 safeLocalDate 校验日号
     const anchor = new Date(new Date(now).getFullYear(), new Date(now).getMonth() + off, 1);
     const date = safeLocalDate(anchor.getFullYear(), anchor.getMonth(), Number(relMonthDay[2]));

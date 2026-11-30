@@ -48,3 +48,6 @@ migration.json
 
 # 冻结副本（评测用，体积含模型 junction，不入库）
 frozen-*/
+
+# 本地临时文件
+_commit_msg.txt

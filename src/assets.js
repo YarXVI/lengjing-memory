@@ -327,7 +327,10 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
       if (ok) continue;
       const url = runtimeBaseUrl.replace(/\/+$/u, "") + "/" + file.name;
       logger.info?.("[assets] 下载", url, file.size);
-      await downloadFile(url, target, { timeoutMs, fetchImpl });
+      // 修复 20：单文件下载用「剩余 deadline」做超时，而不是原始 timeoutMs（120s）——
+      // 否则 45s 的整体预算压不住一个卡住的进行中下载。
+      const fileTimeoutMs = Math.max(1, deadline - Date.now());
+      await downloadFile(url, target, { timeoutMs: fileTimeoutMs, fetchImpl });
       if (statSize(target) !== file.size) throw new Error("size mismatch: " + file.name);
       if ((await sha256File(target)) !== file.sha256) throw new Error("sha256 mismatch: " + file.name);
     }
@@ -340,7 +343,9 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
       if (ok) continue;
       const url = modelBaseUrl.replace(/\/+$/u, "") + "/" + DEFAULT_MODEL.repo + "/resolve/main/" + file.name;
       logger.info?.("[assets] 下载", url, file.size);
-      await downloadFile(url, target, { timeoutMs, fetchImpl });
+      // 修复 20：同 runtime 文件，单文件下载超时取「剩余 deadline」。
+      const fileTimeoutMs = Math.max(1, deadline - Date.now());
+      await downloadFile(url, target, { timeoutMs: fileTimeoutMs, fetchImpl });
       if (statSize(target) !== file.size) throw new Error("size mismatch: " + file.name);
       if ((await sha256File(target)) !== file.sha256) throw new Error("sha256 mismatch: " + file.name);
     }
@@ -363,8 +368,16 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
 // 可选 cross-encoder 精排模型（rerankEnabled=true 才走这条路径；默认不下载）
 // ---------------------------------------------------------------------------
 
-/** 精排模型文件是否齐全（默认只比大小；verify=true 再校验 sha256）。 */
-export function checkRerankModel({ modelDir, verify = false } = {}) {
+/**
+ * 精排模型文件是否齐全（**只比大小**，不做完整性校验）。
+ *
+ * 修复：删掉此前的 `verify` 参数 —— 它被声明却从未被读取（死参数），
+ * 而注释写着「verify=true 再校验 sha256」，会让调用方误以为拿到了校验结果。
+ * 职责分工：本函数只回答「文件在不在、大小对不对」（快、同步）；
+ * **完整性校验由 ensureRerankModel 负责**（它在 existing.ok 后用 sha256File 逐个比对，
+ * 默认 verify=true）。若将来需要本函数也校验，必须改成 async 并同步更新两个调用点。
+ */
+export function checkRerankModel({ modelDir } = {}) {
   if (!modelDir) return { ok: false, missing: ["modelDir"], modelDir: null };
   const missing = [];
   for (const file of RERANK_MODEL.files) {
@@ -500,7 +513,9 @@ export async function ensureRerankModel(options = {}) {
     sharedDir,
     modelDir: explicitDir,
     autoDownload = true,
-    verify = false,
+    // 修复 19：与 ensureAssets 对齐，默认校验 sha256。此前只比文件大小，大小匹配但内容
+    // 损坏的精排模型（279MB）会被当成可用，直到 InferenceSession.create 失败才降级。
+    verify = true,
     modelBaseUrl = DEFAULT_MODEL_BASE_URL,
     logger = {},
     timeoutMs = 300000,

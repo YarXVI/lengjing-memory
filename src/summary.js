@@ -22,8 +22,11 @@ const TECH_RE = /(https?:\/\/|[A-Za-z]:\\|\/(?:src|usr|etc)\/|\b(?:npm|pnpm|git|
 
 function clip(text, max) {
   const value = String(text ?? "").replace(/\s+/gu, " ").trim();
-  if (value.length <= max) return value;
-  return value.slice(0, Math.max(0, max - 1)) + "…";
+  // 修复：按**码点**截断，避免把代理对（emoji / CJK 扩展区）切成半个字符。
+  // 旧实现用 slice(0, max-1) 按 UTF-16 code unit 切，边界落在代理对中间会产出乱码。
+  const chars = Array.from(value);
+  if (chars.length <= max) return value;
+  return chars.slice(0, Math.max(0, max - 1)).join("") + "…";
 }
 
 /**

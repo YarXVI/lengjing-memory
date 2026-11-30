@@ -156,7 +156,8 @@ function normalizeItem(raw) {
   if (typeof raw.id !== "string" || raw.id.length === 0) return null;
   const content = typeof raw.content === "string" ? raw.content : "";
   if (!content.trim()) return null;
-  const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now();
+  // 修复 23：负时间戳（时间回拨/损坏）不合法，回退 now，否则污染时间排序与衰减路径。
+  const createdAt = Number.isFinite(raw.createdAt) && raw.createdAt > 0 ? raw.createdAt : Date.now();
   const summary =
     typeof raw.summary === "string" && raw.summary.trim() ? clipSummary(raw.summary) : clipSummary(content);
   return {
@@ -171,7 +172,7 @@ function normalizeItem(raw) {
     source: normalizeSource(raw.source),
     status: STATUSES.has(raw.status) ? raw.status : "active",
     createdAt,
-    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt,
+    updatedAt: Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? raw.updatedAt : createdAt,
     lastAccess: Number.isFinite(raw.lastAccess) ? raw.lastAccess : 0,
     accessCount: Number.isFinite(raw.accessCount) ? Math.max(0, Math.floor(raw.accessCount)) : 0,
     // v3.16：**doc2query 问法要落库**。
@@ -496,6 +497,10 @@ export class MemoryStore {
       // replay 期间只建一级索引；子句索引在末尾用一次全量重建完成（同一份文本只分词一次）。
       /** 能 parse 且 _replay 认账的行原文（修复 1 重写文件时按它们重建，顺序不变）。 */
       const validLines = [];
+      // 修复 11：所有 JSON.parse **成功**的行（含 _replay 返回 false 的未知 op / 空 content）。
+      // 慢路径重写必须按它重建，而不是 validLines —— 否则「合法 JSON 但 replay 失败」的行
+      // 会被整行删除（静默数据丢失），与「只剔除 parse 失败、不剔除未知 op」的前向兼容设计矛盾。
+      const parsedLines = [];
       /** JSON.parse 失败的行数（真正的「坏行」；只剔除这些，不剔除未知 op 的合法 JSON）。 */
       let corruptLines = 0;
       try {
@@ -512,6 +517,8 @@ export class MemoryStore {
               corruptLines += 1;
               continue;
             }
+            // 修复 11：parse 成功的行无论 _replay 是否认账，都保留原样供慢路径重写。
+            parsedLines.push(trimmed);
             if (!this._replay(record)) {
               this.skippedLines += 1;
               continue;
@@ -521,7 +528,7 @@ export class MemoryStore {
         }
         // 修复 1（最高优先）：文件末尾半行会让**后续每一次写入永久损坏**。
         // 详见 _repairTrailingLine 的注释：必须在这里先修一次文件，而不是只跳过坏行。
-        this._repairTrailingLine({ raw, corruptLines, validLines });
+        this._repairTrailingLine({ raw, corruptLines, validLines, parsedLines });
         // 修复 3 配套：旧日志里的 {op:"forget"} 已被 replay 成 tombstone，但磁盘上旧的
         // upsert 行仍留着被遗忘的原文 —— 必须 compact 一次才算真的「删掉」。
         // 这次 compact 是「隐私兜底」而非启动必需：失败只告警（磁盘上可能仍有原文），
@@ -605,7 +612,7 @@ export class MemoryStore {
    * @param {{ raw?: string, corruptLines?: number, validLines?: string[] }} context
    * @returns {{ mode: string, dropped: number }|null} null 表示无需修复
    */
-  _repairTrailingLine({ raw, corruptLines = 0, validLines = [] } = {}) {
+  _repairTrailingLine({ raw, corruptLines = 0, validLines = [], parsedLines = [] } = {}) {
     const tailBroken = typeof raw === "string" && raw.length > 0 && !raw.endsWith("\n");
     if (!tailBroken && !(corruptLines > 0)) return null;
     // 快速路径：只有「最后一条完整记录少写了换行」。补一个字节即可，零重写。
@@ -629,7 +636,10 @@ export class MemoryStore {
       }
     }
     // 慢路径：剔除 parse 失败的行，重写为「合法行 + 换行」。
-    const payload = validLines.length > 0 ? validLines.join("\n") + "\n" : "";
+    // 修复 11：按 parsedLines（所有 parse 成功的行）重建，而不是 validLines（只含 replay 成功的行）——
+    // 未知 op / 空 content 的合法 JSON 会被 _replay 判 false，但它们不该被删。
+    const rebuildLines = parsedLines.length > 0 ? parsedLines : validLines;
+    const payload = rebuildLines.length > 0 ? rebuildLines.join("\n") + "\n" : "";
     const tmpPath = `${this.filePath}.repair.${process.pid}.tmp`;
     try {
       fs.writeFileSync(tmpPath, payload, "utf8");
@@ -652,7 +662,7 @@ export class MemoryStore {
     this.repairedLines = Math.max(0, corruptLines | 0);
     this.repairedTail = true;
     // 文件已被重写为「合法行」：行数以磁盘为准，否则 _shouldCompact 会拿旧行数误判。
-    this.lineCount = validLines.length;
+    this.lineCount = rebuildLines.length;
     this._knownFileSize = -1;
     this._info("init repaired corrupt log (rewrote valid lines)", {
       file: this.filePath,
@@ -737,7 +747,9 @@ export class MemoryStore {
       return 0;
     }
     if (!raw) return 0;
-    let attached = 0;
+    // 修复 24：access.jsonl 是 append 日志，同一 id 可能有多行（多次 flushAccess）。
+    // 返回的「挂回条目数」应去重统计，而不是按行累加（否则被高估）。
+    const attachedIds = new Set();
     for (const line of raw.split(/\r?\n/u)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -752,9 +764,9 @@ export class MemoryStore {
       if (!item) continue;
       if (Number.isFinite(rec.accessCount)) item.accessCount = rec.accessCount;
       if (Number.isFinite(rec.lastAccess)) item.lastAccess = rec.lastAccess;
-      attached += 1;
+      attachedIds.add(rec.id);
     }
-    return attached;
+    return attachedIds.size;
   }
 
   _replay(record) {

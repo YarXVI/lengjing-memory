@@ -288,6 +288,10 @@ export async function createLocalEmbedder(options = {}) {
   const bundle = await withTimeout(cacheEntry, timeoutMs, 'loading local embedding model');
   const { ort, session, tokenizer, dim } = bundle;
   const maxSequenceLength = tokenizer.maxLength;
+  // 修复 9：引用计数。bundleCache 是模块级共享的（同一 cacheKey 的所有 embedder
+  // 共用同一个 session），每次成功返回一个 embedder 就多一个使用者。dispose() 只归还
+  // 自己的那一份引用，归零才 release session —— 否则一个实例释放会把别人的 session 一起带走。
+  bundle.refCount = (Number(bundle.refCount) || 0) + 1;
 
   async function embed(texts) {
     if (!Array.isArray(texts)) throw new TypeError('[local-embed] embed(texts) expects an array of strings');
@@ -343,7 +347,12 @@ export async function createLocalEmbedder(options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    bundle.refCount = Math.max(0, (Number(bundle.refCount) || 0) - 1);
+    // 还有别的实例在用 → 只减计数，绝不碰 session。
+    if (bundle.refCount > 0) return;
+    // 归零：只有缓存项仍是「本次加载的那一份」才删（缓存可能已被重建）。
     if (cacheEntry && bundleCache.get(cacheKey) === cacheEntry) bundleCache.delete(cacheKey);
+    bundle.released = true;
     try {
       if (typeof session.release === 'function') session.release();
     } catch {}

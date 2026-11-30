@@ -1499,8 +1499,20 @@ export function apply(ctx, rawConfig) {
   let syncServer = null
   let syncDispose = null
   let syncBootstrapError = ''
+  // 修复（P1-3）：注册失败不能是单向棘轮。
+  // 病灶：旧实现 syncBootstrapError 只写不清，一次瞬时失败（依赖版本不兼容、服务未就绪）
+  // 就会让本机作为同步**服务端**的能力在本进程内**永久失效**，即使 dsh-sync 后来恢复正常。
+  // 与 profileRetryCount 同类问题（那边已有冷却复位），这里补上。
+  let syncBootstrapFailedAt = 0
+  const SYNC_BOOTSTRAP_COOLDOWN_MS = 60000
   const bootstrapSync = () => {
-    if (syncDispose || syncBootstrapError) return
+    if (syncDispose) return
+    if (syncBootstrapError) {
+      // 冷却期内不重试（避免每次 syncNow 都撞一次失败）；冷却结束清零重试。
+      if (Date.now() - syncBootstrapFailedAt < SYNC_BOOTSTRAP_COOLDOWN_MS) return
+      syncBootstrapError = ''
+      dlog('sync-bootstrap-retry', { reason: 'cooldown-elapsed' })
+    }
     const service = getSync()
     if (!service) return // dsh-sync 还没起来：下次 syncNow 时会再试
     try {
@@ -1517,6 +1529,7 @@ export function apply(ctx, rawConfig) {
       dlog('sync-server-ready', { deviceId: String(service.identity?.().deviceId || '').slice(0, 8) })
     } catch (err) {
       syncBootstrapError = String(err?.message || err)
+      syncBootstrapFailedAt = Date.now()
       log.warn('[companion-memory] memory sync server 注册失败:', syncBootstrapError)
     }
   }
@@ -4629,6 +4642,32 @@ export function apply(ctx, rawConfig) {
     if (Number.isFinite(t) && t > 0) renderClockMs = t
   }
 
+  // 修复 6（影响评分#4）：query 改写抽成单一函数，agent/created 与 renderAgentMemory 复用。
+  // 病灶：渲染侧用改写后的 recallQuery 查精排缓存（rerankOrders），而 agent/created 用
+  // 原始 rawQuery 算精排 —— 二者 key 不一致，改写生效时精排顺序永远 miss，白烧一轮 ONNX。
+  // 现在两处都用同一份改写结果，缓存 key 对齐。
+  const recallQueryOf = (agent, rawQuery) => {
+    let recallQuery = rawQuery
+    if (cfg.queryRewrite !== false && rawQuery) {
+      try {
+        const history = (agent?.session?.deriveMessages?.() || [])
+          .filter((m) => m && m.role === 'user')
+          .map((m) => (typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.map((c) => (c && c.text) || '').join('') : '')))
+          .filter((t) => typeof t === 'string' && t.trim())
+        // 排除「当前这句」自己
+        if (history.length > 0 && history[history.length - 1] === rawQuery) history.pop()
+        if (history.length > 0) {
+          const rw = rewriteQuery(rawQuery, history, { lookback: Number(cfg.queryRewriteLookback) > 0 ? Number(cfg.queryRewriteLookback) : 3 })
+          if (rw.changed) {
+            recallQuery = rw.rewritten
+            dlog('query-rewritten', { reason: rw.reason, entity: String(rw.entity || '').slice(0, 24) })
+          }
+        }
+      } catch {}
+    }
+    return recallQuery
+  }
+
   const renderAgentMemory = (agent) => {
     try {
       const rawQuery = lastUserText(agent)
@@ -4637,31 +4676,8 @@ export function apply(ctx, rawConfig) {
       try { lastOutputQuery = String(rawQuery || ''); lastOutputQueryAt = Date.now() } catch {}
       const sessionIdForCache = String(agent?.session?.id || agent?.session?.sessionId || '')
       // v0.9.0 P4：多轮改写（只在召回侧用；prompt 里仍用原始 query）。
-      //
-      // ✅ 评测环境**现在可以生效**（2026-11-28 更正）：桥的 deriveMessages() 已返回
-      // [...最近 N 轮, 当前这一句]（见 adapters/bridge.mjs 的 renderBlock），
-      // bench22/lengjing.py 每题传 recent（BENCH22_RECENT_N 默认 6）。
-      // 仅在 recent 为空或宿主不提供 deriveMessages 时才退化为「只有当前这一句」。
-      // 历史说明：旧桥确实只返回当前这一句，那是桥的 bug，已在桥侧修掉，别再按旧结论否定本项。
-      let recallQuery = rawQuery
-      if (cfg.queryRewrite !== false && rawQuery) {
-        try {
-          const history = (agent?.session?.deriveMessages?.() || [])
-            .filter((m) => m && m.role === 'user')
-            .map((m) => (typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.map((c) => (c && c.text) || '').join('') : '')))
-            .filter((t) => typeof t === 'string' && t.trim())
-          // 排除「当前这句」自己
-          if (history.length > 0 && history[history.length - 1] === rawQuery) history.pop()
-          if (history.length > 0) {
-            const rw = rewriteQuery(rawQuery, history, { lookback: Number(cfg.queryRewriteLookback) > 0 ? Number(cfg.queryRewriteLookback) : 3 })
-            if (rw.changed) {
-              recallQuery = rw.rewritten
-              dlog('query-rewritten', { reason: rw.reason, entity: String(rw.entity || '').slice(0, 24) })
-            }
-          }
-        } catch {}
-      }
-      const query = recallQuery
+      // 改写逻辑统一走 recallQueryOf（与 agent/created 共享同一份改写结果，精排缓存 key 对齐）。
+      const query = recallQueryOf(agent, rawQuery)
       // 渲染用的「聚焦词」：关闭 focusRender 时传空串，等于回到 v0.5.1 的渲染路径（A/B 对照组）。
       const focus = cfg.focusRender === false ? '' : rawQuery
       const sessionId = sessionIdForCache
@@ -4685,7 +4701,13 @@ export function apply(ctx, rawConfig) {
       // 1) 分层：最近的会话摘要 + 阶段摘要（同一 scope 优先）
       const summaries = []
       try {
-        const all = store.list({ type: 'episodic', status: 'active', limit: 500 })
+        // 修复（P1-2）：limit 必须足够大，否则「摘要被原子 episodic 挤出窗口」。
+        // 病灶：episodic 类型下混着大量原子日常条目（实测 M02 库 active episodic 1708 条，
+        // 其中 summary 只有 138 条 = 8%）；listRefs 的 limit 保留**最新写入的 N 条**，
+        // limit:500 时实测 96 条 phase-summary 里 70 条被挤出窗口 ——
+        // 而 phase-summary 正是「跨度大的旧事实」唯一入口。
+        // 与画像路径（refreshProfileRuntime / 渲染侧都用 limit:100000）口径对齐。
+        const all = store.list({ type: 'episodic', status: 'active', limit: 100000 })
           .filter((item) => summaryKindOf(item))
           .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         // 作用域判定放宽（配合 searchScopes）：user:local = 用户级事实，sessionScope = 当前会话。
@@ -5470,9 +5492,14 @@ export function apply(ctx, rawConfig) {
       if (String(cfg.rareLane || 'off') !== 'off' && query) {
         try {
           const minMain = Number(cfg.rareLaneMinMain) > 0 ? Number(cfg.rareLaneMinMain) : 24
-          if (queryItems.length < minMain) {
+          // 修复（P1-1）：必须看**真正会进块的那个数组**。
+          // 病灶：queryItemsFiltered 在 relevanceFilter/typeQuota 生效时是**新数组**
+          // （prioritizeByRelevance / reserveByType 都返回新数组），与 queryItems 已断开引用；
+          // 旧实现既用 queryItems 判长度、又 push 进 queryItems，补充条目永远进不了块，
+          // 而 dlog('rare-lane') 仍照常打「已加 N 条」，制造已生效的假象。
+          if (queryItemsFiltered.length < minMain) {
             const rare = store.rareTokens(query, { limit: 2 }) || []
-            const have = new Set(queryItems.map((x) => x.id))
+            const have = new Set(queryItemsFiltered.map((x) => x.id))
             const added = []
             for (const r of rare) {
               // df 太高的词不算稀有（绝对阈值，避免依赖外部作用域变量）
@@ -5489,7 +5516,9 @@ export function apply(ctx, rawConfig) {
               if (added.length >= 12) break
             }
             if (added.length > 0) {
-              queryItems.push(...added)
+              // 修复（P1-1）：写入真正进块的数组，并同步 taken 防止后续段落重复。
+              queryItemsFiltered.push(...added)
+              for (const it of added) taken.add(it.id)
               dlog('rare-lane', { n: added.length, rare: rare.map((r) => r.token + ':' + r.df).join(',') })
             }
           }
@@ -6031,7 +6060,9 @@ export function apply(ctx, rawConfig) {
               // 评测确定性：query 向量与精排都**等算完**，没有竞速、没有跳过、topN 固定。
               // 把这段工作的 promise 挂到 agent 上，评测桥 await 它之后再读 text()，
               // 不再靠「sleep 多久」碰运气（emit 不会等 async handler）。
-              const probeQuery = lastUserText(agent)
+              const rawProbe = lastUserText(agent)
+              // 修复 6：精排/向量预热的 query 用改写后的 recallQuery，与渲染侧缓存 key 对齐。
+              const probeQuery = recallQueryOf(agent, rawProbe)
               const prep = (async () => {
                 if (!probeQuery) return
                 const key = String(probeQuery).trim()
@@ -6046,7 +6077,9 @@ export function apply(ctx, rawConfig) {
               try { agent.memoryReady = prep } catch {}
               await prep.catch((err) => { dlog('eval-deterministic-prep-error', { error: String(err?.message || err).slice(0, 160) }) })
             } else try {
-              const probeQuery = lastUserText(agent)
+              const rawProbe = lastUserText(agent)
+              // 修复 6：精排/向量预热用改写后的 recallQuery，与渲染侧缓存 key 对齐。
+              const probeQuery = recallQueryOf(agent, rawProbe)
               const warmMs = Number(cfg.queryVectorWarmTimeoutMs) > 0 ? Number(cfg.queryVectorWarmTimeoutMs) : 2000
               if (probeQuery && !queryVectors.has(String(probeQuery).trim())) {
                 await Promise.race([

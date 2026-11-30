@@ -216,7 +216,7 @@ export async function syncWithPeer({ sync, store, deviceId, page = DEFAULT_PAGE,
   //   autoReleased/released（重复推送自动放行）、pulledOversized/pushSkipped（超限单条）。
   // 2026-11-29（R2/R3）：新增 pulledOversizedItems（被跳过的超限单条的 id+字节数）、
   //   releaseHint/release（被隔离时的可操作放行出口，见 applyRemote 的 release 语义）。
-  const stats = { ok: true, deviceId: target, myItems: mine.length, myDigest, pulled: 0, pushed: 0, adopted: 0, newer: 0, skipped: 0, conflict: 0, contentConflict: 0, contentResolved: 0, vecPending: 0, rejectedFuture: 0, rejectedClockForward: 0, rejectedTimestamp: 0, autoReleased: false, released: null, pulledOversized: 0, pulledOversizedItems: [], pushSkipped: 0, quarantined: 0, quarantine: null, releaseHint: '', release: null, reasons: [], pages: 0, chunks: 0 }
+  const stats = { ok: true, deviceId: target, myItems: mine.length, myDigest, pulled: 0, pushed: 0, adopted: 0, newer: 0, skipped: 0, conflict: 0, contentConflict: 0, contentResolved: 0, vecPending: 0, rejectedFuture: 0, rejectedClockForward: 0, rejectedTimestamp: 0, autoReleased: false, released: null, pulledOversized: 0, pulledOversizedItems: [], pushSkipped: 0, quarantined: 0, quarantine: null, releaseHint: '', release: null, reasons: [], pages: 0, chunks: 0, pullTruncated: false }
 
   // ---- 1. info：先换 digest，相同就整轮跳过 ----
   let info = null
@@ -261,11 +261,14 @@ export async function syncWithPeer({ sync, store, deviceId, page = DEFAULT_PAGE,
   // 服务端从未读取 —— 已删除；不要以为这是增量拉取（原因见服务端 pull handler 的注释：
   // 增量会同时破坏「push 需要完整对端摘要」与「v2 内容签名摘要的收敛保证」）。
   const remote = []
+  let lastTotal = 0
   try {
     let cursor = 0
     for (let guard = 0; guard < 200; guard += 1) {
       const response = await sync.rpc(target, SYNC_OPS.pull, { cursor, limit: page }, { timeoutMs })
       if (!response || typeof response !== 'object') break
+      const respTotal = Number(response.total)
+      if (Number.isFinite(respTotal) && respTotal > lastTotal) lastTotal = respTotal
       const pageItems = Array.isArray(response.items) ? response.items : []
       const pageOversized = Array.isArray(response.oversizedItems) ? response.oversizedItems : []
       // R2-修复3：一页可能**只含被跳过的超限条**（items 为空）。这种情况下不能当成
@@ -297,6 +300,14 @@ export async function syncWithPeer({ sync, store, deviceId, page = DEFAULT_PAGE,
       if (nextCursor <= cursor) break
       cursor = nextCursor
       if (cursor >= (Number(response.total) || 0)) break
+    }
+    // 修复 22：guard 上限（200 页）退出后校验「是否真的拉完」。超大库（>200×page）
+    // 会被静默漏拉，且 push 侧会把未拉到的 id 误判为「对端没有」而全量重推。
+    // 记录服务端声称的 total（每页都带），供下面与已消费游标比对。
+    stats.pullTruncated = false
+    if (lastTotal > 0 && cursor < lastTotal) {
+      stats.pullTruncated = true
+      logger.warn?.('[mem-sync] pull 未拉完：已消费 ' + cursor + ' / 服务端 ' + lastTotal + ' 条（分页上限或游标提前终止）')
     }
     stats.pulled = remote.length
     const outcome = applyRemote(store, remote)

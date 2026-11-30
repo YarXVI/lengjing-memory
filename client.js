@@ -1302,6 +1302,8 @@ window.__ModuleLoader__.load({
       const [activeOp, setActiveOp] = useState('')
       const [activeTarget, setActiveTarget] = useState('')
       const dirtyRef = useRef(new Set())
+      // 修复 13：保存前把「本次真正要提交的 key」快照到这里，applyState 按它精准清 dirty。
+      let pendingSubmittedKeys = null
       const busyRef = useRef(false)
       // 修复 2（竞态）：请求序号。每次 load 递增，响应回来时不是最新就直接丢弃。
       const loadSeqRef = useRef(0)
@@ -1342,7 +1344,20 @@ window.__ModuleLoader__.load({
           if (!hasDirty) setDraft(toDraft(applied.config))
           return
         }
-        if (mode === 'write' && hasDirty) return
+        // 修复 13：保存成功后必须**精准清掉本次已提交的 dirty key**，而不是
+        // 「hasDirty 恒真 → 直接 return → dirty 永远不清」。（save 提交前会把
+        // submittedKeys 快照到闭包变量 pendingSubmittedKeys，这里按它扣减。）
+        if (mode === 'write') {
+          const submitted = pendingSubmittedKeys || new Set()
+          const nextDirty = new Set()
+          for (const key of dirtyRef.current) if (!submitted.has(key)) nextDirty.add(key)
+          dirtyRef.current = nextDirty
+          setDirty(nextDirty)
+          // 剩余仍有未提交编辑 → 保留草稿（不把用户刚敲的内容冲掉）；否则重置草稿。
+          if (nextDirty.size === 0) setDraft(toDraft(applied.config))
+          pendingSubmittedKeys = null
+          return
+        }
         setDraft(toDraft(applied.config))
         dirtyRef.current = new Set()
         setDirty(new Set())
@@ -1406,19 +1421,30 @@ window.__ModuleLoader__.load({
           const fields = Array.isArray(state.fields) ? state.fields : []
           const byKey = new Map(fields.map((field) => [field.key, field]))
           const patch = {}
+          // 修复 14：空数字框的字段（fieldValue 返回 undefined）这次不提交，但它的
+          // dirty 标记必须清掉，否则用户永远无法摆脱「未保存」状态（以前直接 return，
+          // dirtyRef 里仍留着这个 key，连请求都没发）。
+          const skipped = []
           // 修复 6：空输入框 → undefined（= 这次不提交这个字段）。
           // 以前 `Number('') === 0` 会把「清空」当成「改成 0」，服务端再夹到最小值，
           // 用户什么都没填却被悄悄改了配置。
           for (const key of dirtyRef.current) {
             const value = fieldValue(byKey.get(key), draft[key])
-            if (value === undefined) continue
+            if (value === undefined) { skipped.push(key); continue }
             patch[key] = value
           }
           if (!Object.keys(patch).length) {
-            setNotice('没有需要保存的修改')
+            const rest = new Set(dirtyRef.current)
+            for (const key of skipped) rest.delete(key)
+            dirtyRef.current = rest
+            setDirty(rest)
+            if (rest.size === 0) setDraft(toDraft((stateRef.current || state).config))
+            setNotice(skipped.length ? '没有需要保存的修改（已清空的字段保持原值）' : '没有需要保存的修改')
             setError('')
             return
           }
+          // 修复 13：提交前快照「本次真正提交的 key」，applyState 只清这些、保留剩余 dirty。
+          pendingSubmittedKeys = new Set(Object.keys(patch))
           const result = await api('patch', { patch })
           writeEpochRef.current += 1
           applyState(result && result.state, 'write')

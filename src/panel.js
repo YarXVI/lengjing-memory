@@ -386,8 +386,10 @@ export function panelState(deps) {
         content: redact(item.content || ''),
         importance: typeof item.importance === 'number' ? item.importance : 0,
         createdAt: item.createdAt || 0,
-        factKey: meta.factKey || '',
-        factValue: meta.factValue || '',
+        // v3.x3：factValue 也会带手机号/密码原文（factkey.js 抽槽原样写入），
+        // 必须与 summary/content 一样过 redact，否则面板记忆库展开时明文进 DOM。
+        factKey: redact(meta.factKey || ''),
+        factValue: redact(meta.factValue || ''),
         validFrom: meta.validFrom || item.createdAt || 0,
         validTo: meta.validTo || 0,
         supersededBy: meta.supersededBy || '',

@@ -116,7 +116,12 @@ function fromPanelState(state) {
   const preferredRole = pickEmbedRole(roles);
   const modelName = slot ? baseNameOf(slot.model) : "";
   const advertised = Array.isArray(state?.models) ? state.models.map((item) => String(item?.name || "")).filter(Boolean) : [];
-  const model = advertised.includes(modelName) || modelName ? modelName : (slot?.name || preferredRole?.model || "");
+  // 修复：原写法 `advertised.includes(modelName) || modelName ? A : B` 因 || 优先级高于 ?:
+  // 实际等价于 `modelName ? modelName : B` —— advertised 校验是死代码，
+  // 槽位指向未被 supervisor 广告的模型名时仍会返回它（后续 embeddings 404 或静默降级）。
+  const model = (modelName && advertised.includes(modelName))
+    ? modelName
+    : (slot?.name || preferredRole?.model || modelName || "");
   return {
     front: isHttpUrl(front) ? front : "",
     port: Number(config.frontPort) || Number(state?.runningPort) || 0,

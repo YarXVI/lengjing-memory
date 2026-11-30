@@ -349,7 +349,13 @@ export function migrateLegacyStore({ legacyDir, targetDir, logger = {}, now = Da
   }
   // 修复9：时间戳打平但内容不同时会产生「保留副本」（preserved），这也算真正的增量 ——
   // 旧实现只看 incomingNewer 与新 id 数，冲突副本永远不会落盘。
-  const isDelta = merged.upserts > targetIds.size || merged.incomingNewer > 0 || merged.conflicts.length > 0
+  // 修复（P0）：**遗忘也必须算增量**。
+  // 病灶：目标库已有某 id 的 upsert 正文、旧库对同 id 有 forget 记录时，
+  // mergeStoreRecords 只递增 forgottenFromLegacy（不递增 upserts/incomingNewer/conflicts），
+  // 于是三个条件全 false → 整块重写被跳过 → 磁盘上旧正文原封不动，get() 仍能读回明文。
+  // 这正好推翻了「修复8：迁移不能复活已遗忘正文」的隐私保证。
+  const isDelta = merged.upserts > targetIds.size || merged.incomingNewer > 0
+    || merged.conflicts.length > 0 || merged.forgottenFromLegacy > 0
   if (isDelta || target.lines === 0) {
     const tmp = targetFile + '.migrate-' + now() + '.tmp'
     try {

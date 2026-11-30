@@ -678,7 +678,15 @@ export function parseDueAt(text, now = Date.now()) {
   const hour = hourMatch ? Math.min(23, Number(hourMatch[1])) : cnHourMatch ? Math.min(23, cnToNumber(cnHourMatch[1])) : 20;
   const minute = hourMatch ? (hourMatch[2] ? Math.min(59, Number(hourMatch[2])) : /半/u.test(hourMatch[0]) ? 30 : 0) : cnHourMatch && cnHourMatch[2] ? 30 : 0;
   const pm = /(下午|傍晚|晚上|明晚|今晚)/u.test(t);
-  const resolvedHour = /中午/u.test(t) ? 12 : pm && hour < 12 ? hour + 12 : hour;
+  // 修复「中午 + 显式钟点」：有显式钟点（hourMatch/cnHourMatch 命中）时「中午1点」按
+  // 12 小时制 +12 → 13；无显式钟点（hour 是默认 20）时才把「中午」钉到 12。
+  const hasExplicitHour = Boolean(hourMatch || cnHourMatch);
+  let resolvedHour = hour;
+  if (/中午/u.test(t)) {
+    resolvedHour = hasExplicitHour && hour < 12 ? hour + 12 : (hasExplicitHour ? hour : 12);
+  } else if (pm && hour < 12) {
+    resolvedHour = hour + 12;
+  }
   const withTime = (dayStart) => {
     const date = new Date(startOfDay(dayStart));
     date.setHours(resolvedHour, minute, 0, 0);

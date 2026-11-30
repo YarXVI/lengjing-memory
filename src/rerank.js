@@ -321,15 +321,19 @@ export async function createReranker(options = {}) {
       if (Date.now() >= deadline) { timedOut = true; break }
       const chunk = list.slice(start, start + batchSize)
       try {
-        const chunkScores = await runInference(bundle, new Array(chunk.length).fill(query), chunk)
+        // 修复 18：单批 runInference 也要受剩余 deadline 约束。旧实现只查「批次之间」，
+        // 单批 session.run 卡住时整个 scorePairs 会一直挂起，超时承诺失效。
+        const remainMs = Number.isFinite(deadline) ? Math.max(1, deadline - Date.now()) : 0
+        const chunkPromise = runInference(bundle, new Array(chunk.length).fill(query), chunk)
+        const chunkScores = remainMs > 0 ? await withTimeout(chunkPromise, remainMs, 'reranking one batch') : await chunkPromise
         for (let k = 0; k < chunkScores.length; k += 1) {
           const idx = start + k
           if (idx < scores.length) scores[idx] = Number(chunkScores[k]) || 0
         }
         completed = start + chunkScores.length
       } catch (error) {
-        // 推理本身失败（非超时）→ 保留已完成的，标记未完成
-        timedOut = false
+        // 推理本身失败或单批超时 → 保留已完成的，标记超时/未完成
+        if (Number.isFinite(deadline) && Date.now() >= deadline) timedOut = true
         break
       }
       if (Date.now() >= deadline && completed < list.length) { timedOut = true; break }

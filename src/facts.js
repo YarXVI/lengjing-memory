@@ -179,11 +179,13 @@ export function extractFact(item, ctx = {}) {
   if (!subject && /我/u.test(nearText)) subject = '我'
 
   // 金额：只在**谓词附近**找，且必须是真的金额（有单位，或金钱谓词下的裸数字）
+  // 修复 25：predicate === '买' 是死代码（PREDICATES 无「买」谓词），已删；
+  // 弱金额改用定义好的 MONEY_WEAK_RE（带前后边界），避免内联正则把「二月一号还」里的中文数字误判为金额。
   let amount = ''
-  if (MONEY_PRED.has(predicate) || predicate === '买') {
+  if (MONEY_PRED.has(predicate)) {
     const strong = MONEY_STRONG_RE.exec(nearText)
-    const weak = strong ? null : (/[0-9]+|[零一二两三四五六七八九十百千万半]{2,6}/u.exec(nearText))
-    const picked = strong ? strong[1] : (weak ? weak[0] : null)
+    const weak = strong ? null : MONEY_WEAK_RE.exec(nearText)
+    const picked = strong ? strong[1] : (weak ? weak[1] : null)
     if (picked) {
       const n = cnToNum(picked)
       if (Number.isFinite(n) && n > 0 && n < 1000000) amount = n + '元'

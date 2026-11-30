@@ -37,8 +37,10 @@ export function cosine(a, b) {
   let na = 0;
   let nb = 0;
   for (let index = 0; index < left.length; index += 1) {
-    const x = Number(left[index]) || 0;
-    const y = Number(right[index]) || 0;
+    // 修复 17：非有限分量（NaN/±Infinity）显式置 0。旧写法 Number(Infinity)||0 保留 Infinity，
+    // 会让 dot/na/nb 变 Infinity，最终 Infinity/Infinity = NaN → 该条静默失去向量召回。
+    const x = Number.isFinite(Number(left[index])) ? Number(left[index]) : 0;
+    const y = Number.isFinite(Number(right[index])) ? Number(right[index]) : 0;
     dot += x * y;
     na += x * x;
     nb += y * y;

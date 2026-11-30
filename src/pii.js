@@ -189,7 +189,13 @@ const isDigitAt = (s, idx) => idx >= 0 && idx < s.length && isAsciiDigit(s[idx])
  * @returns {number[] | null} 各组合长度；未对齐返回 null
  */
 function groupLengthsAt(norm, soft, start, end) {
-  if (isDigitAt(norm, start - 1) && !soft[start]) return null
+  // 「国家码 + 手机号」边界：+8613812345678 / 008613812345678 里，手机号 138 前面是
+  // 国码末位数字（6），不是号码的一部分。只看「起点前是否恰好是一个完整国码前缀」来放行，
+  // 避免「从一串数字中间开始匹配」的误判把整串漏掩（v3.x3 修复 +86 无分隔符漏脱敏）。
+  if (isDigitAt(norm, start - 1) && !soft[start]) {
+    const prefix = norm.slice(0, start)
+    if (!/^(?:\+|00)?86$/u.test(prefix)) return null
+  }
   if (isDigitAt(norm, end) && !soft[end]) return null
   const lens = []
   let cur = 0
@@ -446,6 +452,13 @@ export function redactPII(text, options = {}) {
       if (!m[0]) { rule.re.lastIndex += 1; continue }
       const start = m.index
       const end = start + m[0].length
+      // 国家码 + 手机号误判为身份证：008613812345678 是 15 位数字，不是身份证。
+      // 命中区间以国码开头（0086 / +86 / 86）时跳过 idcard，交给后面的 phone 规则处理。
+      // （v3.x3 修复 0086 整串被误掩成 *** 的过度脱敏。）
+      if (rule.type === 'idcard' && /^(?:\+|00)?86/u.test(norm.slice(start, start + 4))) {
+        if (rule.re.lastIndex > start + 1) rule.re.lastIndex = start + 1
+        continue
+      }
       // 数字类规则：必须对齐到原始数字组边界，且分组形状像该类号码。
       // （v3.x2 修复过度脱敏：`她 2026-11-28 13812345678 来的` 拼出的 19 位不是银行卡。）
       if (rule.numeric) {

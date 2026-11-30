@@ -59,7 +59,11 @@ function hashOf(value) {
 const SIG_FIELDS = ['type', 'content', 'summary', 'entities', 'keywords', 'importance', 'confidence', 'source', 'status']
 
 /** meta 中不参与内容签名的键（派生/本机态，不是用户内容）。 */
-const SIG_EXCLUDED_META = new Set(['embedding', 'contentHmac', 'contentLength', 'scope', 'lastAccess', 'accessCount']);
+// 修复 10：把「本机遗忘/supersede 的时刻与理由」这类**派生时间戳/本机态**也排除出内容签名。
+// 病灶：两台设备各自独立遗忘同一条记录时，tombstone 的 meta.forgottenAt 必然不同，
+// 而它此前参与签名 → 两端 contentSignatureOf 不同 → 幂等重推被误判成 destructive →
+// 触发 quarantine 把正常删除传播整批拦住，且 digest 永不收敛。
+const SIG_EXCLUDED_META = new Set(['embedding', 'contentHmac', 'contentLength', 'scope', 'lastAccess', 'accessCount', 'forgottenAt', 'forgottenReason', 'scrubbedForget', 'validTo', 'supersededBy', 'supersededReason', 'hmacAlgo', 'replacementSummary']);
 
 /**
  * 稳定视图的规范化文本：键序固定 + meta 键排序，保证两端对「同一份内容」得到同一字符串。
@@ -617,13 +621,17 @@ export function applyRemote(store, records, options = {}) {
     // 例外：本机已有**同一份内容**（签名相同）时不算攻击 —— 那只是高时钟差对端的
     // 幂等重推，交给 LWW 跳过即可，不该每轮刷一条 rejectedClockForward 噪声。
     const local = localById.get(item.id) || null
-    if (local && drift > trust.monotonicSlackMs) {
+    // 修复 21：单调性判定用 referenceAt（本机见过的最新时间）做基准，而非 now。
+    // 否则本机已 adopt 过「略未来时间戳」的记录后，正常的高时钟差对端（快 3~5 分钟）
+    // 的后续覆盖仍会被 clock-forward 误拒。referenceAt = max(localMaxUpdatedAt, now)。
+    const clockDrift = remoteUpdatedAt - referenceAt
+    if (local && clockDrift > trust.monotonicSlackMs) {
       if (contentSignatureOf(local) !== contentSignatureOf(clean)) {
         result.rejectedClockForward += 1
         reasons.push({
           id: item.id,
           reason: 'clock-forward',
-          driftMs: drift,
+          driftMs: clockDrift,
           slackMs: trust.monotonicSlackMs,
           referenceAt,
           note: '对端时间戳持续推进而本机没动：时钟漂移或攻击',
