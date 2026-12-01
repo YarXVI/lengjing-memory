@@ -322,6 +322,26 @@ function tailText(file, bytes = 64 * 1024) {
 }
 
 export function panelState(deps) {
+  /**
+   * 安全调用可选的运行态 getter（修复 P1-2）。
+   *
+   * 病灶：panelState 里只有 stats / active / logTail 有 try/catch，
+   * 而 getRetrieval / getRerankState / getSummaryState / getProfileState / getLastConsolidation
+   * 是**裸调** —— 任意一个抛错就让整个 /state 返回 500，面板整页打不开（不是局部降级）；
+   * 且异常 message 会原样返回前端（含绝对路径/堆栈片段）。
+   *
+   * 现在：每个 getter 单独兜，失败返回 { __error } 让前端降级显示。
+   */
+  const safeCall = (fn, fallback = null) => {
+    if (typeof fn !== 'function') return fallback
+    try {
+      return fn()
+    } catch (error) {
+      const code = String((error && error.code) || (error && error.name) || 'error')
+      try { console.warn('[companion-memory][panel] state getter failed:', code) } catch {}
+      return { __error: code }
+    }
+  }
   const cfg = deps.getConfig()
   // v3.20 安全修复 1：面板出口脱敏。默认开（cfg.panelRedactPII !== false）。
   // 只脱敏**内容型**字段（记忆正文/摘要/日志尾）；id、类型、时间戳、embedding 维度
@@ -371,12 +391,15 @@ export function panelState(deps) {
     files: {
       itemsBytes: (() => { try { return statSync(join(deps.dataDir, 'items.jsonl')).size } catch { return 0 } })(),
     },
-    lastConsolidation: typeof deps.getLastConsolidation === 'function' ? deps.getLastConsolidation() : (deps.lastConsolidation || null),
+    lastConsolidation: safeCall(deps.getLastConsolidation, deps.lastConsolidation || null),
     // 记忆库 tab 用：只透出面板需要的字段（避免把整个 meta 里的向量灌给前端）。
     // v3.20：content / summary 是**原文**，实测会直接带出「13812345678 / XJ7K2MQP4 /
     // zhangsan@example.com」，所以出口必须过 redactPII；id / type / 时间戳 / 向量维度
     // 等元数据不脱敏（它们不是内容，掩码会让前端无法做 key 与排序）。
-    memories: active.slice(0, 500).map((item) => {
+    // 修复（P1）：必须取**最新** 500 条。store.listRefs 的截断语义是「保留最新
+    // limit 条」，但返回顺序仍是插入序（旧→新）；此前 slice(0,500) 等于把最新的切掉 ——
+    // 库超过 500 条后，面板「记忆库」页看不到任何新写入的记忆，用户会以为自动抽取坏了。
+    memories: active.slice(-500).map((item) => {
       const meta = item.meta || {}
       return {
         id: item.id,
@@ -398,7 +421,7 @@ export function panelState(deps) {
       }
     }),
     // 检索链路实时状态（由 index.js 的 getRetrieval 提供；缺失时前端按配置推断并标注）。
-    retrieval: typeof deps.getRetrieval === 'function' ? deps.getRetrieval() : null,
+    retrieval: safeCall(deps.getRetrieval, null),
     // v0.9.0（S3）：精排 / 摘要 / 画像的**运行态**。
     //
     // 为什么要有：`rerankEnabled: true` 只说明配置开着，答不出「它是不是真的在工作」。
@@ -414,9 +437,9 @@ export function panelState(deps) {
     // 三者都是可选的（老 index.js 不提供 getter 时给 null，前端按「不可观测」处理）。
     // 刻意**不加进 PANEL_FIELDS**：它们是运行态而不是配置项，
     // 而 v073-config-wiring.test.js 要求面板字段必须先在 DEFAULTS 声明。
-    rerank: typeof deps.getRerankState === 'function' ? deps.getRerankState() : null,
-    summary: typeof deps.getSummaryState === 'function' ? deps.getSummaryState() : null,
-    profile: typeof deps.getProfileState === 'function' ? deps.getProfileState() : null,
+    rerank: safeCall(deps.getRerankState, null),
+    summary: safeCall(deps.getSummaryState, null),
+    profile: safeCall(deps.getProfileState, null),
     // v0.6.6：跨设备同步（dsh-sync 可选依赖；不可用时前端显示「未装 dsh-sync」）。
     sync: (() => {
       const api = deps.sync || {}
@@ -515,7 +538,12 @@ export async function runPanelRequest(deps, endpoint, payload) {
     }
     if (endpoint === 'action') {
       const op = String(payload?.op || '')
-      const handler = deps.actions?.[op]
+      // 修复（P0）：必须用 hasOwn 判定，不能直接 `deps.actions?.[op]`。
+      // 病灶：deps.actions 是普通对象字面量（index.js 里 { consolidate, backfill, forget, reset, syncNow }），
+      // `actions['toString']` / `actions['constructor']` 会沿 Object.prototype 命中，
+      // 于是任意本机进程能通过面板接口调用原型链上的函数并把结果 JSON 化返回（实测
+      // POST {"op":"toString"} → 200 {"ok":true,...,"result":"[object Undefined]"}）。
+      const handler = Object.hasOwn(deps.actions || {}, op) ? deps.actions[op] : null
       if (typeof handler !== 'function') return fail('未知操作：' + op, 'panel/unknown-op')
       // v3.20 安全修复 3：面板层的**准入分级**。
       //

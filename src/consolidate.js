@@ -20,6 +20,7 @@
 import { normalize, tokenize } from "./tokenize.js";
 import { itemTokens } from "./retrieve.js";
 import { factOf, normalizeFactValue } from "./factkey.js";
+import { scopeOf } from "./store.js";
 // 日期构造的唯一口径在 clauses.js：safeLocalDate 做回读校验，cnToNumber 认中文数字。
 // 三个函数族（clauses.resolveRelativeTime / clauses.resolveEventAt / 本文件的 parseDueAt）
 // 以前各写一套、口径不一致，正是这一批时间解析 bug 的根因。
@@ -1079,12 +1080,26 @@ export function resolveFactState(store, options = {}) {
     if (item?.meta?.autoProfile || item?.meta?.kind) continue
     const fact = factOf(item);
     if (!fact || !fact.key) continue;
-    const list = groups.get(fact.key) || [];
+    // 修复（第三轮 P1-3，会话隔离）：**不同 scope 的事实槽位绝不能互相取代**。
+    //
+    // 病灶：入库侧（index.js 的 addCandidate）明确跳过非 user:local 条目，
+    // 而整理侧没有任何 scope 判断 —— 于是 `session:<id>`（工程会话）里一条偶然句子
+    // 可以把 `user:local` 的个人事实标成 superseded。而取代它的条目在 user:local 的
+    // 检索里根本不可见（searchScopes 不含那个 session），
+    // 结果该事实从**所有会话**的记忆块里消失，且没有任何报错。
+    // 实测：mem_...025（user:local / 居住地）被 mem_...027（session:work-session）取代。
+    const scopeKey = scopeOf(item);
+    const groupKey = scopeKey + '\u0000' + fact.key;
+    const list = groups.get(groupKey) || [];
     list.push({ item, fact });
-    groups.set(fact.key, list);
+    groups.set(groupKey, list);
   }
   const report = { keys: 0, superseded: [], inferred: 0 };
-  for (const [key, entries] of groups) {
+  // group key 是 `scope\u0000factKey`（见上面的 scope 隔离修复），
+  // 但写进 meta.factKey 的必须是**纯 fact key** —— 否则 meta 里会混进 scope 前缀，
+  // 下游 factOf()/跨设备同步都会读到脏值。
+  for (const [groupKey, entries] of groups) {
+    const key = groupKey.includes('\u0000') ? groupKey.slice(groupKey.indexOf('\u0000') + 1) : groupKey
     if (!dryRun) {
       for (const entry of entries) {
         const meta = entry.item.meta && typeof entry.item.meta === "object" ? entry.item.meta : {};

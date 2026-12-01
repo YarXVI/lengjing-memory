@@ -14,8 +14,18 @@ function clamp01(value, fallback) {
   return Math.min(1, Math.max(0, value));
 }
 
+/**
+ * Date 的有效上限（毫秒）。超出后 `new Date(v)` 是 Invalid Date，
+ * getFullYear() 等返回 NaN，最终把「到期 2026-12-09」渲染成「到期 NaN-NaN-NaN」进 prompt。
+ */
+const MAX_DATE_MS = 8.64e15
+const isValidDateMs = (value) => Number.isFinite(value) && Math.abs(value) <= MAX_DATE_MS
+
 function formatDate(ts) {
-  const date = new Date(Number.isFinite(ts) ? ts : Date.now());
+  // 修复（第三轮 P1-3）：越界时间戳（来自同步/导入）会让整块出现 NaN-NaN-NaN。
+  // 无效时回退 now，而不是渲染成 NaN。
+  const safe = isValidDateMs(ts) ? ts : Date.now()
+  const date = new Date(safe);
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");

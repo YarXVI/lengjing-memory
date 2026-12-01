@@ -150,19 +150,23 @@ export function normalizeQueryTokens(tokens) {
   const input = Array.isArray(tokens) ? tokens : [];
   // 疑问词直接丢弃；弱 token（领属/功能字窗口）保留在候选与覆盖里，只在评分中降权。
   const kept = input.filter((token) => typeof token === "string" && token.length > 0 && !QUESTION_TOKENS.has(token));
-  // 否定式：查询含"不X"时丢弃对应的肯定词 token（不喜欢 -> 丢 喜欢），
-  // 避免"我不喜欢什么"被"喜欢…"的记忆抢答。
-  const negated = new Set();
+  // 否定式：查询含「不X」时丢弃对应的肯定词 token（不喜欢 -> 丢「喜欢」），
+  // 避免「我不喜欢什么」被「喜欢…」的记忆抢答。
+  //
+  // 修复（第三轮 P1-4）：必须按**完整词全等**匹配，不能按首字前缀。
+  // 病灶：旧实现 negated 存的是单字 token[1]（「喜欢」只存「喜」），过滤时又用
+  // `token[0] === negated 里的字` 判断 —— 于是「不喜欢」会把**同首字的无关实词**一起删掉：
+  //   「我不喜欢吵闹，喜欢喜庆的音乐」→ 「喜庆」被删（首字「喜」）
+  //   同理「不爱」删「爱心/爱好/爱看」、「不吃」删「吃饭/吃亏」。
+  // 被删的若是唯一区分词，检索直接漏检。
+  const negatedWords = new Set();
   for (const token of kept) {
-    if (token.length === 2 && token[0] === "不") negated.add(token[1]);
+    if (token.length === 2 && token[0] === "不") negatedWords.add(token.slice(1));
   }
   const positive = kept.filter((token) => {
     if (token.length === 0) return false;
-    const first = token[0];
-    if (negated.has(first) && token[0] !== "不") {
-      // 保留"不X"自身与以否定字开头的其它 token
-      return false;
-    }
+    // 只删与「不X」的 X **完全相等**的那个 token；「不X」自身保留。
+    if (negatedWords.has(token)) return false;
     return true;
   });
   const result = positive.length > 0 ? positive : kept;

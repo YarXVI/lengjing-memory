@@ -586,8 +586,20 @@ export function hybridSearchWithVector(store, query, options = {}) {
   const limited = lambda >= 1
     ? merged.slice(0, k)
     : mmr(trimForMmr(merged, k, prfUnionN), lambda).slice(0, k);
-  const ordered = intentRerank ? applyIntentRerank(query, limited) : limited;
-  return applyPrecisionFloor(ordered, precisionFloor);
+  // 修复（第三轮 P0-2）：**先过精度闸门，再做意图重排**。
+  //
+  // 病灶：旧顺序是 rerank → floor，而 applyIntentRerank 会把「命中建议词且分数 ≥ 0.4·top」
+  // 的条目**整体提到数组首位**，于是 applyPrecisionFloor 拿到的 entries[0] 不再是真正的 top1 ——
+  // 有效阈值从 0.45·top 掉到 0.4×0.45·top = 0.18·top，**闸门放松 2.5 倍**。
+  // 实测同一批候选：
+  //   [1.00][0.45][0.44][0.30]，query=「下周出差要注意什么」，floor=0.45
+  //   旧顺序 → [0.45, 1.00, 0.44, 0.30]（4 条全留）
+  //   新顺序 → [1.00, 0.45]（2 条）
+  // 生产默认全中：embedIntentRerank=true + blockPrecisionFloor=0.45。
+  //
+  // 职责分离：重排只改**顺序**，闸门只改**成员**。
+  const gated = applyPrecisionFloor(limited, precisionFloor);
+  return intentRerank ? applyIntentRerank(query, gated) : gated;
 }
 
 /**

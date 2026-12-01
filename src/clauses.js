@@ -61,28 +61,51 @@ function trimClause(text) {
     .trim();
 }
 
-function splitByDiscourse(text) {
-  const value = String(text);
-  let cut = -1;
-  let marker = "";
+/**
+ * 找第一个可切的话语标记（返回切点与标记）。
+ * @param {string} value
+ * @returns {{ cut: number, marker: string }}
+ */
+function findDiscourseCut(value) {
   for (const item of DISCOURSE_MARKERS) {
-    let index = value.indexOf(item);
-    while (index !== -1) {
-      if (index >= MIN_PREFIX_BEFORE_MARKER && cut === -1) {
-        cut = index;
-        marker = item;
-      }
-      index = value.indexOf(item, index + 1);
-      if (cut !== -1) break;
-    }
-    if (cut !== -1) break;
+    const index = value.indexOf(item);
+    if (index === -1) continue;
+    // 标记必须落在「前面已有足够内容」的位置（MIN_PREFIX_BEFORE_MARKER）。
+    // 旧实现从同一个 item 的第一个命中开始逐个往后找，但只在本轮内推进；
+    // 这里语义保持一致：找到这段文本里最早出现的、满足前缀要求的那个标记。
+    if (index >= MIN_PREFIX_BEFORE_MARKER) return { cut: index, marker: item };
   }
-  if (cut === -1) return [value];
-  const head = value.slice(0, cut);
-  const tail = value.slice(cut);
-  return [head, ...splitByDiscourse(tail.slice(marker.length))].map((part, index) =>
-    index === 0 ? part : marker + part,
-  );
+  return { cut: -1, marker: "" };
+}
+
+/**
+ * 按话语标记切分。
+ *
+ * 修复（P0，递归爆栈 + 平方级阻塞）：
+ * 旧实现是**尾递归**（`return [head, ...splitByDiscourse(tail.slice(...))]`），每切一次
+ * 递归一层，深度 ≈ 命中次数。实测：
+ *   4000 字符 24ms → 24000 字符 709ms → 40000 字符 1947ms → **60000 字符 RangeError 爆栈**。
+ * 爆栈被 ingest 的 try/catch 兜住 → 这条消息**一条记忆都不入库**（只在 log.warn 留一行），
+ * 长历史里等于静默丢证据。
+ *
+ * 现在改成**迭代**，并设硬上限 MAX_DISCOURSE_PARTS：
+ * 超过上限的剩余文本原样并进最后一段（不丢内容，只是不再细分）。
+ */
+const MAX_DISCOURSE_PARTS = 64
+function splitByDiscourse(text) {
+  const parts = []
+  let rest = String(text)
+  let markerOfNext = ""
+  while (parts.length < MAX_DISCOURSE_PARTS) {
+    const { cut, marker } = findDiscourseCut(rest)
+    if (cut === -1) break
+    // 上一段结尾补的是**上一次切掉的标记**（与旧实现 marker + part 的语义一致）
+    parts.push(markerOfNext + rest.slice(0, cut))
+    markerOfNext = marker
+    rest = rest.slice(cut + marker.length)
+  }
+  parts.push(markerOfNext + rest)
+  return parts
 }
 
 /**

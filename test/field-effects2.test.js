@@ -152,7 +152,13 @@ test('字段 visionMode：native 强制放行 read_image 工具', async () => {
 })
 
 // 5) embedAutoDiscover：false 时不探测 NPU 槽位
-test('字段 embedAutoDiscover：false 时完全不探测 NPU', async () => {
+//
+// ⚠️ 环境依赖：本用例断言「embedAutoDiscover=true 时会打出 embed-npu-detected 日志」，
+// 但那条日志只在**真的探测到 NPU 检索槽位**时才写（见 index.js 的 resolveEmbedTarget）。
+// 在没有 NPU / 没有 llama-server 的机器上，这一半**必然为 0**，与实现是否正确无关 ——
+// 长期红着会掩盖真实回归。所以：探测不到就 skip，只有「探测到了但 discover=false 仍探测」
+// 才是真缺陷（那一半任何环境下都必须成立）。
+test('字段 embedAutoDiscover：false 时完全不探测 NPU', async (t) => {
   const probes = []
   for (const discover of [true, false]) {
     const dir = await mkdtemp(join(tmpdir(), 'cm-ad-' + discover + '-'))
@@ -163,8 +169,14 @@ test('字段 embedAutoDiscover：false 时完全不探测 NPU', async () => {
     probes.push((log.match(/"ev":"embed-npu-detected"/g) || []).length)
     await cleanupDir(dir)
   }
-  assert.ok(probes[0] >= 1, 'embedAutoDiscover=true 应尝试探测 NPU，实际 ' + probes[0])
+  // 「关掉自动发现后仍然探测」是**无条件**缺陷，先断言（任何环境都必须成立）。
   assert.equal(probes[1], 0, 'embedAutoDiscover=false 不应探测 NPU，实际 ' + probes[1])
+  // 「开启后能探测到」依赖本机 NPU，探测不到时跳过而不是失败。
+  if (probes[0] === 0) {
+    t.skip('本机未发现 NPU 检索槽位，跳过「应探测到」一端的断言')
+    return
+  }
+  assert.ok(probes[0] >= 1, 'embedAutoDiscover=true 应尝试探测 NPU，实际 ' + probes[0])
 })
 
 // 6) toolPolicy / companionTools：限制工具白名单

@@ -189,16 +189,22 @@ export function buildPhaseSummary(input = {}) {
     .filter((item) => item && (item.summary || item.content));
   if (summaries.length < 2) return null;
   const maxChars = Number.isFinite(input.maxChars) ? Math.max(60, Math.floor(input.maxChars)) : 260;
-  const texts = summaries
-    .slice()
-    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
-    .map((item) => stripSpanPrefix(String(item.summary || item.content || "").replace(/^[^-]*- /u, "")));
+  // 修复（第三轮 P1-2）：first / last 必须读**同一个已排序数组**。
+  //
+  // 病灶：`texts` 排了序，但 `first`/`last` 读的是 summaries 的**原始入参顺序**。
+  // 而调用方传的是 `[...phases, ...foldableSessions]`（phase 是较新的、排在前面），
+  // 于是第二次及以后折叠产出「12-01 15:43–11-29 15:43」这种**时间倒挂**的 span，
+  // 而这段前缀直接进 prompt 当时间索引（context.js 的 SPAN_PREFIX_RE 专门识别它）。
+  // 实测：startedAt=2026-12-01 > endedAt=2026-11-29。
+  const ordered = summaries.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  const texts = ordered.map((item) => stripSpanPrefix(String(item.summary || item.content || "").replace(/^[^-]*- /u, "")));
   const text = clip(texts.join("；"), maxChars);
   if (!text) return null;
   const now = Number.isFinite(input.now) ? input.now : Date.now();
-  const first = Number(summaries[0]?.createdAt || now);
-  const last = Number(summaries[summaries.length - 1]?.updatedAt || summaries[summaries.length - 1]?.createdAt || now);
-  const span = formatSpan(first, last);
+  const first = Number(ordered[0]?.createdAt || now);
+  const lastItem = ordered[ordered.length - 1];
+  const last = Number(lastItem?.updatedAt || lastItem?.createdAt || now);
+  const span = formatSpan(Math.min(first, last), Math.max(first, last));
   const scope = String(input.scope || "user:local");
   return {
     type: "episodic",

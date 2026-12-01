@@ -98,12 +98,16 @@ export function resolveSeriesDataRoot({ resourcesPath, execPath, pluginDir, crea
     : resolve(process.env.USERPROFILE || process.env.HOME || dirname(dirname('.')))
   const root = join(rootBase, SERIES_DIR_NAME)
   const dir = join(root, PLUGIN_DIR_NAME)
-  const existed = isDir(root)
+  // 修复（P2）：existed 必须是「**实际数据目录**存在」，而不是只看外层系列根。
+  // 病灶：DSHQK 存在但 LengJing 不存在时，existed=true → created=false 且**不建** dir，
+  // 于是面板「已迁入」那一行显示 created=false，与真实状态（目录是本轮新建的）不符。
+  const whatityRoot = isDir(root)
+  const existed = whatityRoot && isDir(dir)
   let created = false
   if (create && !existed) {
     try { mkdirSync(dir, { recursive: true }); created = true } catch (error) { logger.warn?.('[datadir] 创建数据目录失败:', String(error?.message || error)) }
   }
-  return { root, dir, installDir, existed, created }
+  return { root, dir, installDir, existed, created, rootExisted: whatityRoot }
 }
 
 /** 旧的默认数据目录（v0.6.x 及以前）：~/.dsh/companion-memory。 */
@@ -376,6 +380,14 @@ export function migrateLegacyStore({ legacyDir, targetDir, logger = {}, now = Da
   try { entries = readdirSync(legacyDir, { withFileTypes: true }) } catch {}
   for (const entry of entries) {
     if (entry.name === 'items.jsonl') continue
+    // 修复（P1）：**跳过 assets 目录**，交给 seedAssetsFromLegacy 的 manifest 白名单管。
+    //
+    // 病灶：这里走 refreshTree（mtime 新者胜），而 seedAssetsFromLegacy 走
+    // copyManifestAssets（目标已存在就跳过）—— 两条路径对同一个 assets/models/* 给出
+    // **相反的覆盖策略**。只要 legacy 的 mtime 更新，旧模型文件就会覆盖 target 的新模型；
+    // 而 ensureAssets 在 index.js 里传的是 verify:false，只比文件大小 →
+    // 大小碰巧一样就放行，最后加载出旧的/损坏的 ONNX，静默降级为纯词面检索。
+    if (entry.name === 'assets') continue
     const from = join(legacyDir, entry.name)
     const to = join(targetDir, entry.name)
     try {

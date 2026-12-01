@@ -92,7 +92,16 @@ export function createSyncServer({ store, deviceId = '', version = '', logger = 
       const slice = all.slice(offset, offset + page)
 
       // 字段裁剪必须和 client 侧的 transferableOf 一致，否则「不传向量/访问计数」就只是口号。
+      //
+      // 修复（P1）：filter 掉的非法记录必须计入游标消费量。
+      // 病灶：transferableOf 对非法记录（缺 id 等）返回 null 被 filter 掉，而 consumed
+      // 只统计 view 里的条目 —— 那条坏记录**永远不会被消费**，nextCursor 停在它前面，
+      // 客户端每轮重拉同一页直到 200 页 guard 耗尽，且 applyRemote 收到的是截断数据 →
+      // push 方向把「没拉到」当成「对端没有」→ 全量重推。
+      // 现在：记下被丢弃的条数，结束时补进 consumed。
+      const rawSlice = slice
       const view = slice.map((item) => transferableOf(item)).filter(Boolean)
+      const droppedInvalid = rawSlice.length - view.length
 
       // ---- 修复7（c）/ R2-修复3：单条超过 payload 上限时**不能放进正常分页** ----
       // 历史：旧实现先把整页序列化，超限就折半重试；但单条本身超限时折半到只剩它仍超限，
@@ -129,6 +138,9 @@ export function createSyncServer({ store, deviceId = '', version = '', logger = 
         bytes += size
         consumed += 1
       }
+      // 修复（P1）：把 transferableOf 丢弃的非法记录也计入消费，保证游标**必然前进**。
+      // 只在「本页没有因 payload 上限提前 break」时补 —— 若 break 了，剩下的留给下一页。
+      if (recordsOut.length + oversizedItems.length === view.length) consumed += droppedInvalid
       return {
         ok: true,
         items: recordsOut,

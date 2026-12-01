@@ -1303,7 +1303,11 @@ window.__ModuleLoader__.load({
       const [activeTarget, setActiveTarget] = useState('')
       const dirtyRef = useRef(new Set())
       // 修复 13：保存前把「本次真正要提交的 key」快照到这里，applyState 按它精准清 dirty。
-      let pendingSubmittedKeys = null
+      // 修复（第三轮 P1）：必须是 **useRef**，不能是普通 let。
+      // 病灶：组件体内的 `let` 每次渲染都会重置为 null；而 save 在 await 期间
+      // setBusyState/setActiveOp 已触发重渲染 → applyState('write') 读到的是新渲染的 null
+      // → 一个 key 都不扣 → 保存成功后仍显示「未保存」（v0.9.10 的修复在真实交互下失效）。
+      const pendingSubmittedKeysRef = useRef(null)
       const busyRef = useRef(false)
       // 修复 2（竞态）：请求序号。每次 load 递增，响应回来时不是最新就直接丢弃。
       const loadSeqRef = useRef(0)
@@ -1346,16 +1350,16 @@ window.__ModuleLoader__.load({
         }
         // 修复 13：保存成功后必须**精准清掉本次已提交的 dirty key**，而不是
         // 「hasDirty 恒真 → 直接 return → dirty 永远不清」。（save 提交前会把
-        // submittedKeys 快照到闭包变量 pendingSubmittedKeys，这里按它扣减。）
+        // submittedKeys 快照到 pendingSubmittedKeysRef，这里按它扣减。）
         if (mode === 'write') {
-          const submitted = pendingSubmittedKeys || new Set()
+          const submitted = pendingSubmittedKeysRef.current || new Set()
           const nextDirty = new Set()
           for (const key of dirtyRef.current) if (!submitted.has(key)) nextDirty.add(key)
           dirtyRef.current = nextDirty
           setDirty(nextDirty)
           // 剩余仍有未提交编辑 → 保留草稿（不把用户刚敲的内容冲掉）；否则重置草稿。
           if (nextDirty.size === 0) setDraft(toDraft(applied.config))
-          pendingSubmittedKeys = null
+          pendingSubmittedKeysRef.current = null
           return
         }
         setDraft(toDraft(applied.config))
@@ -1444,7 +1448,7 @@ window.__ModuleLoader__.load({
             return
           }
           // 修复 13：提交前快照「本次真正提交的 key」，applyState 只清这些、保留剩余 dirty。
-          pendingSubmittedKeys = new Set(Object.keys(patch))
+          pendingSubmittedKeysRef.current = new Set(Object.keys(patch))
           const result = await api('patch', { patch })
           writeEpochRef.current += 1
           applyState(result && result.state, 'write')

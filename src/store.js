@@ -24,6 +24,12 @@ const MEMORY_TYPES = Object.freeze([
   "commitment",
 ]);
 const TYPE_SET = new Set(MEMORY_TYPES);
+
+/**
+ * Date 的有效上限（毫秒）。超出后 `new Date(v).toISOString()` 抛 RangeError。
+ * @see https://tc39.es/ecma262/#sec-time-values-and-time-range （±8.64e15）
+ */
+const MAX_DATE_MS = 8.64e15;
 const STATUSES = new Set(["active", "superseded", "forgotten"]);
 const MAX_SUMMARY_CHARS = 120;
 const DEFAULT_MAX_LINES = 20000;
@@ -157,7 +163,12 @@ function normalizeItem(raw) {
   const content = typeof raw.content === "string" ? raw.content : "";
   if (!content.trim()) return null;
   // 修复 23：负时间戳（时间回拨/损坏）不合法，回退 now，否则污染时间排序与衰减路径。
-  const createdAt = Number.isFinite(raw.createdAt) && raw.createdAt > 0 ? raw.createdAt : Date.now();
+  // 修复（第三轮）：同时要有**上界** —— Date 的有效范围是 ±8.64e15 毫秒，
+  // 超出后 new Date(v).toISOString() 会抛 RangeError: Invalid time value。
+  // 走同步/导入进来的记录可以带任意大数（sync 只校验顶层 updatedAt/createdAt 的有限性）。
+  const createdAt = Number.isFinite(raw.createdAt) && raw.createdAt > 0 && Math.abs(raw.createdAt) <= MAX_DATE_MS
+    ? raw.createdAt
+    : Date.now();
   const summary =
     typeof raw.summary === "string" && raw.summary.trim() ? clipSummary(raw.summary) : clipSummary(content);
   return {
@@ -172,7 +183,9 @@ function normalizeItem(raw) {
     source: normalizeSource(raw.source),
     status: STATUSES.has(raw.status) ? raw.status : "active",
     createdAt,
-    updatedAt: Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? raw.updatedAt : createdAt,
+    updatedAt: Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 && Math.abs(raw.updatedAt) <= MAX_DATE_MS
+      ? raw.updatedAt
+      : createdAt,
     lastAccess: Number.isFinite(raw.lastAccess) ? raw.lastAccess : 0,
     accessCount: Number.isFinite(raw.accessCount) ? Math.max(0, Math.floor(raw.accessCount)) : 0,
     // v3.16：**doc2query 问法要落库**。
@@ -303,6 +316,11 @@ export class MemoryStore {
       throw new TypeError("MemoryStore requires { dir }");
     }
     this.dir = dir;
+    // 只读闸门（评测规则 3：retrieve 必须只读）。
+    // 由桥在 retrieve 前后 setReadOnly(true/false) 切换；见 _append / flushAccess 的检查。
+    this._readOnly = false;
+    // 落盘写序号（见 _afterWrite）。
+    this.writeSerial = 0;
     // v0.8.3：目录在构造时就建好，_append 不再逐条 mkdir。
     // 失败不抛 —— 有些调用方传的是「稍后才创建」的路径，init() 会再兜一次。
     try { fs.mkdirSync(dir, { recursive: true }); } catch {}
@@ -1130,6 +1148,14 @@ export class MemoryStore {
   }
 
   _append(record) {
+    // 只读闸门（评测规则 3：retrieve 必须只读）。
+    // 桥在 retrieve 期间调 store.setReadOnly(true)，任何落盘写在这里直接拒绝，
+    // 而不是靠调用方自觉 —— 后者已被证明会漏（memory_search 的 recordAccess）。
+    if (this._readOnly) {
+      const error = new Error('MemoryStore is read-only: refusing to append');
+      error.code = 'READ_ONLY';
+      throw error;
+    }
     // v0.8.3（性能审计 P1-1）：mkdir 从**每条**移到一次。
     // 实测 2,000 轮 ingest 的 CPU profile：mkdir 占 19.5%（writeFileUtf8 43.7%），
     // 共约 8,600 次调用 —— 目录早就存在，每次仍然走完整路径解析。
@@ -1236,6 +1262,12 @@ export class MemoryStore {
   }
 
   _afterWrite() {
+    // 写序号（供评测桥检测「retrieve 期间是否发生落盘写」）。
+    // 桥在 retrieve 前后各读一次，差值非 0 就说明只读契约被破坏。
+    // 此前 plugin_base 里没有这个字段 → 桥那句
+    // `Number.isFinite(store?.writeSerial) ? store.writeSerial : 0` 恒取 0 →
+    // 「写没写盘」在评测里永远看不出来（缺陷被静默）。
+    this.writeSerial = (Number(this.writeSerial) || 0) + 1;
     if (this._shouldCompact()) this.compact();
   }
 
@@ -1271,6 +1303,8 @@ export class MemoryStore {
     const ids = [...this._pendingAccess];
     this._pendingAccess.clear();
     if (ids.length === 0) return 0;
+    // 只读闸门：access.jsonl 也是落盘写。retrieve 期间不允许写（规则 3）。
+    if (this._readOnly) return 0;
     // 改进 1：只写计数（约 60 字节/条），不再把完整 item（含 512 float）追加一遍。
     // 实测改前 200 次访问 = 878 KB；改后同样 200 次访问约 12 KB（~73×）。
     const lines = [];
@@ -1415,6 +1449,8 @@ export class MemoryStore {
 
   /** 将所有存活条目重写为 items.jsonl（临时文件 + rename 原子替换），用于压缩日志。 */
   compact() {
+    // 只读闸门：compact 会重写 items/access/vectors 三个文件，是 retrieve 期间最危险的写。
+    if (this._readOnly) return;
     this._cancelAccessTimer();
     this._pendingAccess.clear();
     const tmpPath = `${this.filePath}.${process.pid}.tmp`;
@@ -1766,6 +1802,8 @@ export class MemoryStore {
    */
   attachVector(id, vector) {
     this._assertOpen();
+    // 只读闸门：向量写走独立的 vectors.jsonl，不经过 _append，必须单独拦。
+    if (this._readOnly) return false;
     if (typeof id !== "string" || !id) return false;
     if (!Array.isArray(vector) || vector.length === 0) return false;
     const item = this.items.get(id);
@@ -1783,6 +1821,8 @@ export class MemoryStore {
    */
   attachVectors(rows = []) {
     this._assertOpen();
+    // 只读闸门：同 attachVector。
+    if (this._readOnly) return 0;
     const lines = [];
     for (const row of Array.isArray(rows) ? rows : []) {
       if (!row || typeof row.id !== "string" || !Array.isArray(row.vector) || row.vector.length === 0) continue;
@@ -2726,6 +2766,32 @@ export class MemoryStore {
   }
 
   /**
+   * 只读开关（评测规则 3 的实现点）。
+   *
+   * 为什么需要：评测协议要求 `retrieve()` **只读** —— 不许把考题或答案写进记忆。
+   * 此前插件没有这道闸门，唯一的保障是适配桥在 retrieve 外围调 `store.setReadOnly(true)`，
+   * 但**该方法在 plugin_base 里根本不存在**（桥里那句 `typeof store.setReadOnly !== 'function'`
+   * 恒成立 → 直接跳过护栏，一次都没生效过）。
+   *
+   * 后果（实测链路）：`memory_search` / `memory_get` 内部调 `store.recordAccess()`，
+   * 它把「本次考题命中的记忆 id + 时间戳」经 30 秒去抖后 append 进 `access.jsonl`；
+   * 同时改内存里的 lastAccess → 经 recency 权重间接影响**后续几轮**的检索排序。
+   *
+   * 现在：闸门下沉到 store 层，`_append` / `flushAccess` / `recordAccess` 三处拦截，
+   * 不再依赖调用方自觉。
+   * @param {boolean} on
+   */
+  setReadOnly(on) {
+    this._readOnly = on === true;
+    return this._readOnly;
+  }
+
+  /** 当前是否处于只读态。 */
+  isReadOnly() {
+    return this._readOnly === true;
+  }
+
+  /**
    * 批量记录访问：accessCount++、lastAccess=now（内存立即生效），
    * 落盘按 accessWriteDelayMs 合并：窗口内同一 id 只写一行（P0 治写放大）。
    * @param {string[]} ids
@@ -2733,6 +2799,10 @@ export class MemoryStore {
    */
   recordAccess(ids = []) {
     this._assertOpen();
+    // 只读闸门（评测规则 3）：retrieve 期间的「考题命中」不应改变 lastAccess/accessCount。
+    // 直接返回 0（既不改内存也不落盘）—— 改内存会经 recency 权重间接影响后续检索排序，
+    // 那同样是「检索结果污染了检索」。
+    if (this._readOnly) return 0;
     const now = Date.now();
     let updated = 0;
     for (const id of Array.isArray(ids) ? ids : []) {

@@ -98,8 +98,16 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-/** 目录里模型/运行时是否完整（不校验 sha，除非 verify=true）。 */
-export function checkAssets({ modelDir, runtimeDir, verify = false } = {}) {
+/**
+ * 目录里模型/运行时是否齐全（**只比文件大小**，不做完整性校验）。
+ *
+ * 修复：删掉形参 `verify` —— 它被声明却从未被读取（死参数），注释写着
+ * 「不校验 sha，除非 verify=true」会让调用方误以为传了就校验。
+ * 实测：把 3 个模型文件 truncate 成全零但大小不变 → locateAssets.ok === true。
+ * 职责分工与 checkRerankModel 一致：本函数只回答「文件在不在、大小对不对」；
+ * **完整性校验由 ensureAssets / ensureRerankModel 负责**（它们内部用 sha256File）。
+ */
+export function checkAssets({ modelDir, runtimeDir } = {}) {
   const missing = [];
   if (!modelDir) return { ok: false, missing: ["modelDir"], modelDir: null, runtimeDir: null };
   for (const file of DEFAULT_MODEL.files) {
@@ -291,6 +299,10 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
       try {
         logger.warn?.("[assets] 已有资产校验失败，将尝试重新下载:", bad);
       } catch {}
+      // 注意：**不做「校验失败也返回 ok」的降级**。
+      // 曾考虑在 autoDownload=false 时把校验失败的资产当可用（带 verifyFailed 标记），
+      // 但这会让「模型被截断/损坏」静默通过，反而比降级到纯词面更危险；
+      // 既有测试 test/assets.test.js 也明确钉住了「哈希不匹配 → ok:false」的契约。
     } else {
       return { ...existing, source: "existing" };
     }
@@ -548,7 +560,14 @@ export async function ensureRerankModel(options = {}) {
   const repairDir = existing.ok ? existing.modelDir : "";
   // 共享缓存必须**已存在**才会被采用：不存在时按需求回退 dataDir（不主动创建共享缓存树）。
   const sharedCandidate = sharedDir && existingWritableDir(sharedDir) ? sharedModelDir : "";
-  const modelDir = firstWritableDir(explicitDir ? [path.resolve(explicitDir)] : [repairDir, sharedCandidate, fallbackDir]);
+  // 修复（P2）：显式 rerankModelDir 不可写时也要回退，不能因此永久关掉精排。
+  // 病灶：explicitDir 存在时只试这一个目录，指向只读位置就返回
+  // {ok:false, reason:'no writable model dir'}，而 sharedCandidate / fallbackDir 明明可写。
+  const modelDir = firstWritableDir(
+    explicitDir
+      ? [path.resolve(explicitDir), repairDir, sharedCandidate, fallbackDir]
+      : [repairDir, sharedCandidate, fallbackDir],
+  );
   if (!modelDir) {
     return { ok: false, modelDir: null, source: "unavailable", reason: "no writable model dir", missing: existing.missing || [] };
   }

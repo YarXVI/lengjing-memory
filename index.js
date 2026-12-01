@@ -634,7 +634,24 @@ const HARD_INJECTION_HEAD_RE = /^(?:\[MNEMON\]|MNEMON RUNTIME MEMORY SNAPSHOT|Co
  * 放进硬前缀会把用户正文一起丢掉（实测 <available_skills> 块 + 「帮我记一下水费」
  * 曾被整条判空）。
  */
-const INJECTION_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>|<skill_content[^>]*>[\s\S]*?<\/skill_content>|<available_skills>[\s\S]*?<\/available_skills>|【智能体会议室】[^\n]*/giu
+// 修复（P0，ReDoS）：三个「开标签 + 惰性通配 + 闭标签」分支都有**平方级回溯**。
+//
+// 病灶：文本里有大量开标签却没有对应闭标签时，引擎会为每个起点一路线性扫到结尾。
+// 实测（本机 Node v24）：25000 字符 38ms → 100000 字符 589ms → 200000 字符 2644ms；
+// `<skill_content` 分支 280000 字符 **30743ms**。同步调用点有三处
+// （isRuntimeSnapshotText / stripRuntimeInjection / hasOrphanInjectionTag），
+// 全在事件循环上，一条超长畸形消息就能把整场评测挂死。
+//
+// 修法：把惰性通配限定在**有界长度**内（{0,N}）。注入块本身不可能超过这个量级，
+// 超出的部分不匹配 —— 那种输入本来就会被 hasOrphanInjectionTag 判为孤儿标签拒收。
+const INJECTION_BLOCK_MAX = 8192
+const INJECTION_BLOCK_RE = new RegExp(
+  '<system-reminder>[\\s\\S]{0,' + INJECTION_BLOCK_MAX + '}?<\\/system-reminder>'
+  + '|<skill_content[^>]{0,512}>[\\s\\S]{0,' + INJECTION_BLOCK_MAX + '}?<\\/skill_content>'
+  + '|<available_skills>[\\s\\S]{0,' + INJECTION_BLOCK_MAX + '}?<\\/available_skills>'
+  + '|【智能体会议室】[^\\n]*',
+  'giu',
+)
 
 /**
  * 孤儿标签：开标签被上游切掉、只剩关闭标签的残留（v0.7.6）。
@@ -794,6 +811,17 @@ function lastUserText(agent) {
 // ---------------------------------------------------------------------------
 
 /** 需要做路径校验的配置键（只有这几个会被当成文件/目录去读写）。 */
+/**
+ * 是不是「能被 new Date() 安全消费」的时间戳。
+ *
+ * 为什么需要：Date 的有效范围是 ±8.64e15 毫秒，超出后 toISOString() 抛
+ * RangeError: Invalid time value。而记忆条目的 createdAt / meta.validTo 等字段
+ * 可以经「跨设备同步 / 数据导入」进来任意数值 —— sync.js 只校验顶层时间戳的有限性。
+ */
+export function isValidDateMs(value) {
+  return Number.isFinite(value) && Math.abs(value) <= 8.64e15
+}
+
 export const PATH_CONFIG_KEYS = ['dataDir', 'rerankModelDir', 'profileFile', 'dq2File', 'llmExtractFile']
 
 /** 系统目录：从环境变量取，所以系统装在 D: 这类非默认盘时也能命中。 */
@@ -1436,11 +1464,22 @@ export function apply(ctx, rawConfig) {
     })
   }
   // P6: 开了精排就后台预热（首次要加载 280MB 模型，别把第一次查询卡在超时上）。
+  //
+  // 修复 P0-1：定时器句柄必须保存并在清理链里 clear。
+  // 病灶：旧写法把 setTimeout 的返回值丢弃（只 .unref?.()），dispose 里无从 clear ——
+  // 若插件在 ready resolve 后 2 秒内被卸载，回调仍会执行 getReranker() → createReranker()
+  // → bundle.refCount = 1，把实例写进 rerankerCache；而清理链早已跑完并把它置 null，
+  // 这份引用再也无人 dispose。279MB WASM 堆外 session 常驻到进程结束，热重载逐次累加。
+  let rerankWarmTimer = null
   if (cfg.rerankEnabled) {
     ready.then(() => {
-      setTimeout(() => {
+      if (disposed) return
+      rerankWarmTimer = setTimeout(() => {
+        rerankWarmTimer = null
+        if (disposed) return
         try { getReranker().catch(() => {}) } catch {}
-      }, 2000).unref?.()
+      }, 2000)
+      rerankWarmTimer.unref?.()
     })
   }
 
@@ -1468,10 +1507,15 @@ export function apply(ctx, rawConfig) {
       } catch {}
       // ② 从此不再接受新的长任务（回填 / 嵌入 / 摘要 / 精排）。
       disposed = true
-      if (consolidateTimer) clearTimeout(consolidateTimer)
+      // 修复 P2-4：clear 之后必须置 null —— 否则 scheduleConsolidation 的
+      // `if (consolidateTimer) return` 会被一个已撤销的句柄永久拦住（热重载/实例复用时埋雷）。
+      if (consolidateTimer) { clearTimeout(consolidateTimer); consolidateTimer = null }
       // 修复 L5：backfillTimer 此前不在清理链里 —— 卸载后仍会触发回填并重新加载模型。
       try { if (backfillTimer) clearTimeout(backfillTimer) } catch {}
       backfillTimer = null
+      // 修复 P0-1：精排预热定时器同样不在清理链里（见上面的注释）。
+      try { if (rerankWarmTimer) clearTimeout(rerankWarmTimer) } catch {}
+      rerankWarmTimer = null
       // store 是进程级共享实例（QQbot 也在用），插件卸载时不关闭，避免把另一个入口一起带走。
       try { clearInterval(summaryTimer) } catch {}
       // 本地嵌入模型：ONNX session 是 WASM 堆外对象，不释放会一直占内存。
@@ -1692,8 +1736,12 @@ export function apply(ctx, rawConfig) {
           required: ['query', 'results', 'offset', 'nextOffset', 'hasMore'],
           additionalProperties: false,
         },
-        async execute(args) {
+        async execute(args, exec) {
           await ready
+          // 修复（评测规则 3）：工具路径也要遵守「retrieve 只读」。
+          // 桥在 retrieve 期间调工具时传 { readOnly: true }，此前本签名只收 args，
+          // 第二个参数被直接丢弃 → recordAccess 仍会写 access.jsonl 并改内存 recency。
+          const readOnly = exec && exec.readOnly === true
           const limit = Math.max(1, Math.floor(Number(args.k) || 6))
           const offset = Math.max(0, Math.floor(Number(args.offset) || 0))
           const queryText = String(args.query || '')
@@ -1701,8 +1749,23 @@ export function apply(ctx, rawConfig) {
           const cacheKey = queryText + '|' + (Array.isArray(args.types) ? args.types.join(',') : '')
           const cached = searchPages.get(cacheKey)
           let raw
-          if (cached && Date.now() - cached.at <= SEARCH_PAGE_TTL_MS
-            && (cached.exhausted || cached.results.length >= need)) {
+          // 修复（第三轮 P0-1，隐私）：命中缓存后必须**逐条复核仍是 active**。
+          //
+          // 病灶：缓存里存的是完整的 hit 快照（含 summary 正文）。用户 30 秒内
+          // 通过 memory_forget（工具或面板）删掉命中条目后，store 里已是 tombstone，
+          // 但这条路径直接把旧快照返回 —— 遗忘承诺（「任何读路径都取不到原文」）被绕过。
+          // 块路径有 active 复核，工具出口此前没有。
+          //
+          // 任一条失效就整次当未命中（重算），不用「过滤掉失效项后继续用」——
+          // 那样分页的 offset 会错位。
+          const cacheUsable = !!cached
+            && Date.now() - cached.at <= SEARCH_PAGE_TTL_MS
+            && (cached.exhausted || cached.results.length >= need)
+            && cached.results.every((hit) => {
+              const live = store.get(hit?.item?.id || '')
+              return !!live && live.status === 'active'
+            })
+          if (cacheUsable) {
             raw = cached.results
           } else {
             // 查询向量：自己 embed 以便失败时 invalidate 端点缓存（hybridSearch 内部会吞掉异常）。
@@ -1758,7 +1821,7 @@ export function apply(ctx, rawConfig) {
             if (searchPages.size > 16) searchPages.delete(searchPages.keys().next().value)
           }
           const page = raw.slice(offset, offset + limit)
-          store.recordAccess(page.map((r) => r.item.id))
+          if (!readOnly) store.recordAccess(page.map((r) => r.item.id))
           // v3.x：**工具返回也是出口**。此前这里给的是原文，于是同一条记忆在记忆块里是
           // 138****5678、在 memory_search 的 summary 里却是 13812345678（实测复现）。
           // 白名单传当前 query —— 「我老婆电话是多少」仍然要能原样拿到号码。
@@ -1767,7 +1830,9 @@ export function apply(ctx, rawConfig) {
             results: page.map((r) => ({
               id: r.item.id,
               type: r.item.type,
-              date: new Date(r.item.createdAt || Date.now()).toISOString().slice(0, 10),
+              // 修复（第三轮）：createdAt 可能是同步/导入带来的越界值（> 8.64e15），
+              // new Date(v).toISOString() 会抛 RangeError。这里降级成空串而不是让工具失败。
+              date: isValidDateMs(r.item.createdAt) ? new Date(r.item.createdAt).toISOString().slice(0, 10) : '',
               summary: redactOut(r.item.summary || (r.item.content || '').slice(0, 120), queryText),
               score: Math.round(r.score * 1000) / 1000,
             })),
@@ -1814,11 +1879,13 @@ export function apply(ctx, rawConfig) {
           required: ['id', 'type', 'content', 'summary', 'createdAt', 'confidence', 'status'],
           additionalProperties: false,
         },
-        async execute(args) {
+        async execute(args, exec) {
           await ready
+          // 修复（评测规则 3）：同 memory_search，retrieve 期间不记访问。
+          const readOnly = exec && exec.readOnly === true
           const item = store.get(String(args.id || ''))
           if (!item || item.status === 'forgotten') throw new Error('memory not found: ' + args.id)
-          store.recordAccess([item.id])
+          if (!readOnly) store.recordAccess([item.id])
           const meta = item.meta && typeof item.meta === 'object' ? item.meta : {}
           // v3.x：**工具返回是对话可见的出口**（会进历史、会被上层转发/落盘），必须脱敏。
           // memory_get 自己没有 query 参数，白名单用 renderAgentMemory 记下的本轮用户原话，
@@ -1829,11 +1896,14 @@ export function apply(ctx, rawConfig) {
             type: item.type,
             content: redactOut(item.content, whitelistQuery),
             summary: redactOut(item.summary, whitelistQuery),
-            createdAt: new Date(item.createdAt || Date.now()).toISOString(),
+            createdAt: isValidDateMs(item.createdAt) ? new Date(item.createdAt).toISOString() : '',
             confidence: item.confidence,
             status: item.status || 'active',
           }
-          if (Number.isFinite(meta.validTo)) out.validTo = new Date(meta.validTo).toISOString()
+          // 修复（第三轮）：meta.validTo 来自同步/导入，可能是 1e300 这类「有限但越界」的
+          // 数字 —— new Date(1e300).toISOString() 抛 RangeError，而本 execute 外层没有 try/catch，
+          // 会让这条记忆**永久不可读**（memory_search 能搜到、memory_get 取不出）。
+          if (isValidDateMs(meta.validTo)) out.validTo = new Date(meta.validTo).toISOString()
           if (typeof meta.supersededBy === 'string' && meta.supersededBy) out.supersededBy = meta.supersededBy
           if (typeof meta.replacementSummary === 'string' && meta.replacementSummary) {
             // 旧条目自己带「被谁取代成了什么」，模型不用再猜（同样是记忆正文，一并脱敏）
@@ -1876,6 +1946,13 @@ export function apply(ctx, rawConfig) {
             source: { kind: 'user', ref: 'tool:memory_remember' },
           }, { id: 'tool:memory_remember' }, null)
           const result = lastRemember || { status: 'error' }
+          // 修复（第三轮 P1-4）：写入**失败**必须抛错，不能返回 { status:'error' } 让宿主/模型
+          // 以为存成功了。addCandidate 的 catch 把 store.add 的异常吞成 status:'error'，
+          // 而 execute 此前原样返回 —— 磁盘满 / store 已关闭 / content 非法时，
+          // 界面上看起来都是「已记住」。
+          if (result.status === 'error') {
+            throw new Error('记忆写入失败：' + String(result.reason || 'unknown'))
+          }
           if (result.status === 'saved') return { id: result.id, status: 'saved' }
           if (result.status === 'noop') return { id: result.id || '', status: 'noop' }
           return { id: result.id || '', status: result.status || 'skipped' }
@@ -2470,12 +2547,24 @@ export function apply(ctx, rawConfig) {
       localEmbedderPromise = (async () => {
         const assets = await ensureLocalAssets(true)
         if (!assets || !assets.ok) return null
+        if (disposed) return null   // 修复 P0-2：await 期间可能已卸载
         const { createLocalEmbedder } = await import('./src/local-embed.js')
         const local = await createLocalEmbedder({
           runtimeDir: assets.runtimeDir,
           modelDir: assets.modelDir,
           pooling: DEFAULT_MODEL.pooling,
         })
+        // 修复 P0-2：**创建完成后再复检 disposed**。
+        // 病灶：加载窗口内（23.9MB 冷启 1–3 秒；精排 279MB 更久）插件被卸载时，
+        // 清理链看到的 localEmbedderCache 还是 null → 什么都不释放；
+        // 随后这个 IIFE 恢复执行，把新实例写回 localEmbedderCache ——
+        // 而 dispose 钩子早已执行完，bundle.refCount 永久 +1、session.release() 永不调用。
+        // 现在：命中 disposed 就地 dispose 掉刚创建的实例，再返回 null，引用计数保持平账。
+        if (disposed) {
+          try { local.dispose?.() } catch {}
+          dlog('local-embedder-abort', { reason: 'disposed' })
+          return null
+        }
         const embed = async (texts, options = {}) => {
           const list = (Array.isArray(texts) ? texts : [texts]).map((text) => String(text ?? ''))
           const prefixed = options.query === true && DEFAULT_MODEL.queryPrefix
@@ -2963,6 +3052,15 @@ export function apply(ctx, rawConfig) {
         batchSize: 16,
           timeoutMs: rerankTimeoutOf(),
         })
+        // 修复 P0-2（精排同构）：创建完成后再复检 disposed。
+        // 病灶与 getLocalEmbedder 完全一致：279MB 模型冷启 1–3 秒，加载窗口内被卸载时
+        // 清理链看到的 rerankerCache 还是 null → 不释放；随后这里把实例写回，
+        // 而 dispose 钩子已执行完，refCount 永久 +1、session 永不 release。
+        if (disposed) {
+          try { reranker.dispose?.() } catch {}
+          dlog('reranker-abort', { reason: 'disposed' })
+          return null
+        }
         rerankerCache = reranker
         // ★ 修复 R1 的关键插桩：**任何**成功拿到实例的路径都在这里回写「就绪」。
         // 这是「工具路径的成功重试也能修复块路径」的实现点：此前工具路径（memory_search 等）
@@ -3249,6 +3347,9 @@ export function apply(ctx, rawConfig) {
     // 这里在用户消息进来时先把 query 向量算好并缓存，让同一轮稍后的记忆块渲染能吃上向量。
     const pendingQueryEmbeds = new Map()
     const warmQueryVector = (text) => {
+      // 修复 P1-3：卸载后不再预热 —— 它会经 getEmbedder → getLocalEmbedder
+      // 重新 createLocalEmbedder（新建 ONNX session），而此时已无 dispose 钩子。
+      if (disposed) return Promise.resolve(null)
       if (process.env.CM_NO_WARM === '1') return Promise.resolve(null)
       const key = String(text || '').trim()
       if (!key || key.length > 200) return Promise.resolve(null)
@@ -3508,6 +3609,9 @@ export function apply(ctx, rawConfig) {
   let embedDroppedCount = 0
   let embedClearedCount = 0
   const enqueueEmbed = (job) => {
+    // 修复 P1-3：卸载后不再入队。消费者的 pumpEmbed 有 disposed 守卫，
+    // 队列一旦只进不出就会无界增长（EMBED_QUEUE_CAP 只是单次裁剪，不是终止条件）。
+    if (disposed) return
     if (!cfg.embedEnabled || !job?.text) return
     if (!job.id && !job.cacheQuery) return
     embedQueue.push(job)
@@ -3576,6 +3680,8 @@ export function apply(ctx, rawConfig) {
   const injectionSourceOf = new WeakMap()
 
   const addCandidate = (candidate, message, session) => {
+    // 修复 P1-3：卸载后不再写库（这条链的最终去向是进程级共享 store）。
+    if (disposed) { lastRemember = { status: 'skipped', reason: 'disposed' }; return false }
     lastRemember = null
     if (!candidate || !candidate.content) return false
     // v0.7.6 入库兜底（KIMI P1-1 第 3 条）：即使上游漏了剥离，这里再拦一次。
@@ -4018,12 +4124,27 @@ export function apply(ctx, rawConfig) {
   const rollupSummaries = () => {
     const max = cfg.summaryRollupAfter > 0 ? cfg.summaryRollupAfter : 5
     try {
-      const active = store.list({ type: 'episodic', status: 'active', limit: 500 })
+      // 修复（P1-1）：limit 必须足够大。`episodic` 下混着大量原子日常条目
+      // （M02 实测 active episodic 1708 条，summary 只有 138 条 = 8%），
+      // listRefs 的 limit 保留「最新 N 条」，limit:500 时实测 session-summary 命中 0/138
+      // → `sessions.length < max+1` 恒真 → 阶段摘要折叠**永远不触发**。
+      // 与渲染侧的 `limit: 100000` 口径对齐。
+      const active = store.list({ type: 'episodic', status: 'active', limit: 100000 })
       const byTime = (a, b) => (a.createdAt || 0) - (b.createdAt || 0)
       // v0.6.3：工程会话的摘要不参与折叠 —— 否则它们会被压进 user:local 的阶段摘要，
       // 把编码内容带进个人记忆（真实库实测就发生过）。
-      const sessions = active.filter((item) => item?.meta?.kind === 'session-summary' && !item?.meta?.workSession).sort(byTime)
-      const phases = active.filter((item) => item?.meta?.kind === 'phase-summary').sort(byTime)
+      //
+      // ⚠️ 关于「跨会话可见」：把普通会话的摘要折叠成 user:local 的阶段摘要**是设计意图**，
+      // 不是缺陷 —— 阶段摘要就是「从多段会话里蒸馏出的用户级长期知识」，正因为它是 user:local
+      // 才能被所有会话检索到。这条通路唯一的边界是 **workSession**（工程/编码内容不得进个人记忆），
+      // 该判据已在此处生效。曾经尝试「只折叠 user:local 的摘要」，会让折叠永远不触发
+      // （session-summary 的 scope 恒为 session:<id>），已回退。
+      const sessions = active
+        .filter((item) => item?.meta?.kind === 'session-summary' && !item?.meta?.workSession)
+        .sort(byTime)
+      const phases = active
+        .filter((item) => item?.meta?.kind === 'phase-summary')
+        .sort(byTime)
       if (sessions.length < max + 1) return null
       const foldableSessions = sessions.slice(0, sessions.length - 2)
       const inputs = [...phases, ...foldableSessions]
@@ -4047,7 +4168,7 @@ export function apply(ctx, rawConfig) {
       // 兜底上限：被折叠的旧摘要保留最近 N 条，更早的仍然遗忘（否则库会一直长）。
       try {
         const keep = Number(cfg.rolledSummaryKeep) > 0 ? Number(cfg.rolledSummaryKeep) : 40
-        const rolled = store.list({ type: 'episodic', status: 'active', limit: 500 })
+        const rolled = store.list({ type: 'episodic', status: 'active', limit: 100000 })
           .filter((x) => x?.meta?.kind === 'session-summary' && x?.meta?.rolledUpInto)
           .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         for (const x of rolled.slice(keep)) { try { store.forget(x.id, 'rolled-up:overflow') } catch {} }
@@ -4236,6 +4357,11 @@ export function apply(ctx, rawConfig) {
   }
 
   const ingest = async (session, event) => {
+    // 修复 P1-3：卸载后仍有已 emit 未处理的 session/event 在排队。
+    // 旧实现这条写入链（ingest → addCandidate → store.add）**一个 disposed 守卫都没有**，
+    // 会往进程级共享 store 写条目、把向量任务推进一个「有 disposed 守卫的消费者」的队列
+    // （只进不出），并经 warmQueryVector 重新创建 ONNX session（与 P0-2 同一泄漏面）。
+    if (disposed) return
     if (!cfg.autoIngest || !event) return
     // 库攒够条目后触发画像生成（apply 时那次检查必然遇到空库，只能在这里补）。
     // 节流：store.list 是全量解析，后段一次约 0.6s，不能每轮都查 —— 每 30 条消息试一次。
