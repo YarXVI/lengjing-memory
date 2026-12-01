@@ -1,0 +1,18 @@
+# ---- 全局默认 ----
+* text=auto
+
+# ---- 模型与运行时二进制：**禁止任何换行符转换** ----
+#
+# 病灶：core.autocrlf=true（Windows 默认）时 git 会把工作树的 LF 转成 CRLF。
+# tokenizer.json 是文本文件（21277 个裸 LF，439125 B）。若 checkout 时被转成 CRLF，
+# 字节数会变成 460402 B，src/assets.js 里的 size/sha256 校验必然失败 →
+# 触发重新下载 → 评测环境无外网 → 本地嵌入与精排全部静默不可用（A 直接归零）。
+#
+# 注意：gitattributes 是**后者优先**，所以这些规则必须写在 * text=auto 之后。
+models/bge-small-zh-v1.5/tokenizer.json -text
+models/bge-small-zh-v1.5/config.json -text
+models/bge-small-zh-v1.5/tokenizer_config.json -text
+models/bge-small-zh-v1.5/special_tokens_map.json -text
+models/bge-small-zh-v1.5/onnx/model_int8.onnx binary
+*.wasm binary
+*.onnx binary
