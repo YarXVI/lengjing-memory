@@ -6,14 +6,15 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 
 ## 从干净检出运行（评测 / 新机器必读）
 
-> **必需的模型与运行时二进制已入库**（约 37 MB），`git clone` 后**无需任何额外准备**即可运行。
-> 只有**可选**的精排模型（296 MB）不在库，见第 3 节。
+> **两个模型与运行时二进制全部已入库**（向量 23 MB + 精排 266 MB + wasm 14 MB，共约 322 MB），
+> `git clone` 后**无需任何额外准备**即可运行 —— 精排模型以分片形式存放，首次使用时自动重组（见第 3 节）。
 
 ### 1. 已入库的部分（不用管）
 
 | 内容 | 体积 | 路径 |
 |---|---:|---|
 | 嵌入模型 `bge-small-zh-v1.5` int8 ONNX | 23.2 MB | `models/bge-small-zh-v1.5/` |
+| 精排模型 `bge-reranker-base` int8 ONNX | 265.9 MB | `models/bge-reranker-base/`（分片，见第 3 节） |
 | onnxruntime wasm | 14.2 MB | `runtime/ort/ort-wasm-simd-threaded.wasm` |
 | onnxruntime ESM 入口与 common | 0.23 MB | `runtime/ort/*.js`、`runtime/ort/common/` |
 
@@ -49,20 +50,36 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 
 </details>
 
-### 3. 可选：精排模型
+### 3. 精排模型（已入库，以分片形式）
 
-`rerankEnabled: true`（默认）时会用到 `bge-reranker-base`（MIT 许可，约 296 MB）。
-它**不在仓库里**，且**不参与启动自举**（体积太大，不该让每个新用户一装就下 296MB）；
-只在第一次真正需要精排时按需拉取。缓存位置为**用户级共享目录**
-`<legacy 库>/assets/models/bge-reranker-base`（多个数据目录共用一份）。
-想完全避开它就把 `rerankEnabled` 设 false（会退化为纯向量 + 词面排序）。
+`rerankEnabled: true`（默认）时会用到 `bge-reranker-base`（MIT 许可，265.91 MiB）。
 
-需要时手工放置，或用：
+**它已入库**，但 onnx 超过 GitHub 单文件 100 MiB 硬限制，所以切成 3 片存放：
+
+| 内容 | 体积 | 路径 |
+|---|---:|---|
+| tokenizer | 16.31 MiB | `models/bge-reranker-base/tokenizer.json` |
+| onnx 分片 ×3 | 99.61 + 99.61 + 79.60 MiB | `models/bge-reranker-base/onnx/model_int8.onnx.part{1,2,3}` |
+
+**无需任何手工步骤** —— 首次需要精排时，`src/assets.js` 会自动把分片流式拼回
+`onnx/model_int8.onnx`（实测 514 ms，合并后 sha256 与原文件**逐字节一致**）。
+之后走哈希缓存，无额外开销。
+
+设计要点：重组是**幂等**的（目标文件已存在且大小正确就零 IO）和**原子**的
+（先写 `.reassembling`，校验通过才 rename，断电不留半截文件）。
+
+想完全避开精排就把 `rerankEnabled` 设 false（会退化为纯向量 + 词面排序）。
+
+<details>
+<summary>离线机器手工重建（一般用不到）</summary>
 
 ```bash
-# 从 HuggingFace 镜像取（Xenova/bge-reranker-base）
-# 需要的文件：config.json / tokenizer.json / onnx/model.onnx
+cd models/bge-reranker-base/onnx
+cat model_int8.onnx.part1 model_int8.onnx.part2 model_int8.onnx.part3 > model_int8.onnx
+# 校验：sha256 应为 2059d8ef0b6e935b4845e11b38c9af9e9e2e7b91f69fc99efe03254e0a7da8d3
 ```
+
+</details>
 
 ### 4. 自检
 
@@ -76,10 +93,11 @@ node test/client-smoke.mjs      # 期望 CLIENT_SMOKE_OK
 | 检查项 | 结果 |
 |---|---|
 | 嵌入模型 | dim 512，onnxruntime 1.31.1，model `bge-small-zh-v1.5-int8` |
+| 精排模型 | 分片自动重组 514 ms，sha256 匹配，打分 2.542 / -10.185 / -10.107（排序正确） |
 | 完整链路 | 8 轮 ingest → 9 条 items + 向量 → `memory_search` 命中原文 |
 | 全量单测 | 729 项：**726 pass / 0 fail / 3 skip** |
 | 前端冒烟 | `CLIENT_SMOKE_OK` |
-| 工作区大小 | 39.8 MB（模型 23.22 MB + wasm 14.16 MB） |
+| 工作区大小 | 322.05 MB（向量 23.22 + 精排 265.91 + wasm 14.16 MB） |
 
 > 三个 skip 分别是：内置小模型建向量（干净检出未附带本地小模型）、
 > padding 分档（需真实模型）、NPU 自动发现（本机无 NPU 槽位时跳过）。
