@@ -3576,8 +3576,16 @@ export function apply(ctx, rawConfig) {
             // v0.8.3（性能审计 P1-2）：向量走 attachVector —— 不重写整条 item、
             // 不重建倒排/规范化/子句索引、不写 items.jsonl。此前走 store.update，
             // 每条记忆因此写盘两次（内容一次、向量一次），并让 lineCount 翻倍触发 compact。
-            store.attachVector(job.id, vector)
-            dlog('embed', { id: job.id, dim: vector.length, source: lastEmbedTarget?.source || '' })
+            // 修复（第五轮 P0 配套）：**必须检查返回值**。
+            // attachVector 在任何拒绝路径（只读 / id 非法 / vector 空 / 条目不存在）都返回 false，
+            // 而旧实现不检查、照打 embed 日志 —— job 已从 shift() 取出，不入库也不回队，
+            // 向量永久丢失且日志看起来一切正常。
+            const attached = store.attachVector(job.id, vector)
+            if (attached) {
+              dlog('embed', { id: job.id, dim: vector.length, source: lastEmbedTarget?.source || '' })
+            } else {
+              dlog('embed-attach-skipped', { id: job.id, dim: vector.length })
+            }
           }
         }
         if (firstQuery) {

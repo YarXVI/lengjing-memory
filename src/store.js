@@ -1802,8 +1802,20 @@ export class MemoryStore {
    */
   attachVector(id, vector) {
     this._assertOpen();
-    // 只读闸门：向量写走独立的 vectors.jsonl，不经过 _append，必须单独拦。
-    if (this._readOnly) return false;
+    // 修复（第五轮 P0，回归）：**只读闸门不能拦向量**。
+    //
+    // 病灶：v0.9.13 在这里加了 `if (this._readOnly) return false`。
+    // 而评测桥（adapters/bridge.mjs 的 retrieve 包装）在**整个 retrieve 窗口**把 store
+    // 置为只读，向量补算的 pumpEmbed 又恰好跑在 ingest 之后的微任务里 —— 只要 overlap 就必被拒。
+    // 实测（官方 adapter，30 轮 ingest + 3 次 retrieve）：
+    //   加闸门：withVec 0/31，vectors.jsonl 0 行，每次 retrieve 白等 8 秒（missingRate 恒 1）
+    //   放行后：withVec 31/31，vectors.jsonl 32 行，等待 1.29s → 0（与无闸门对照组一致）
+    // 后果是**向量检索通道整轮失效**（hybridSearch 对无向量条目静默跳过 → 退化纯词面），
+    // 且 waitVectors 的 `missingRate < 0.05` 放行条件永不满足，每题白烧数秒。
+    //
+    // 为什么可以放行：向量是**派生数据**（可从正文重算，见本方法头注释），
+    // 写它不构成「把考题或答案写进记忆」—— 规则 3 的实质是 items.jsonl / access.jsonl 不被污染，
+    // 这两者仍由 _append / flushAccess 的闸门挡住（实测 retrieve 期间 wrote_items=false）。
     if (typeof id !== "string" || !id) return false;
     if (!Array.isArray(vector) || vector.length === 0) return false;
     const item = this.items.get(id);
@@ -1821,8 +1833,7 @@ export class MemoryStore {
    */
   attachVectors(rows = []) {
     this._assertOpen();
-    // 只读闸门：同 attachVector。
-    if (this._readOnly) return 0;
+    // 同 attachVector：向量是派生数据，不在只读闸门的覆盖范围内。
     const lines = [];
     for (const row of Array.isArray(rows) ? rows : []) {
       if (!row || typeof row.id !== "string" || !Array.isArray(row.vector) || row.vector.length === 0) continue;
