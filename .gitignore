@@ -26,6 +26,7 @@ scripts/
 !README.md
 !NOTICE.md
 !MODELS.md
+!RETRIEVAL-DIAGNOSIS.md
 
 # eval/ 里只有测试夹具需要入库（其余是一次性诊断脚本，含调试语料）
 eval/*
