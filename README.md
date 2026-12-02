@@ -67,9 +67,23 @@ DSH 陪伴型 agent 记忆系统 —— M2 + P3 + P4（会话摘要、分段预�
 ### 4. 自检
 
 ```bash
-node --test test/*.test.js      # 期望 725 pass / 2 skip / 0 fail（干净检出、无模型）
+node --test test/*.test.js      # 期望 726 pass / 3 skip / 0 fail（干净检出，含模型）
 node test/client-smoke.mjs      # 期望 CLIENT_SMOKE_OK
 ```
+
+实测（从 GitHub 重新 `git clone` 本 tag、无 `node_modules`）：
+
+| 检查项 | 结果 |
+|---|---|
+| 嵌入模型 | dim 512，onnxruntime 1.31.1，model `bge-small-zh-v1.5-int8` |
+| 完整链路 | 8 轮 ingest → 9 条 items + 向量 → `memory_search` 命中原文 |
+| 全量单测 | 729 项：**726 pass / 0 fail / 3 skip** |
+| 前端冒烟 | `CLIENT_SMOKE_OK` |
+| 工作区大小 | 39.8 MB（模型 23.22 MB + wasm 14.16 MB） |
+
+> 三个 skip 分别是：内置小模型建向量（干净检出未附带本地小模型）、
+> padding 分档（需真实模型）、NPU 自动发现（本机无 NPU 槽位时跳过）。
+> 它们**不依赖缺失的模型**，其余测试照常通过。
 
 模型缺失时 `assets.test.js` 会 skip，其余测试照常通过 —— 但**功能是降级的**，别把测试全绿当成环境就绪。
 
