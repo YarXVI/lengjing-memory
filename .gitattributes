@@ -9,6 +9,10 @@
 # 触发重新下载 → 评测环境无外网 → 本地嵌入与精排全部静默不可用（A 直接归零）。
 #
 # 注意：gitattributes 是**后者优先**，所以这些规则必须写在 * text=auto 之后。
+# 精排模型：tokenizer 是 JSON（禁换行转换），onnx 分片是纯二进制。
+# 分片尤其危险：一旦被 autocrlf 改写，拼回来的 sha256 就对不上（v0.9.12 踩过同样的坑）。
+models/bge-reranker-base/tokenizer.json -text
+*.part* binary
 models/bge-small-zh-v1.5/tokenizer.json -text
 models/bge-small-zh-v1.5/config.json -text
 models/bge-small-zh-v1.5/tokenizer_config.json -text

@@ -10,6 +10,13 @@ assets/
 models/*
 !models/bge-small-zh-v1.5/
 !models/bge-small-zh-v1.5/**
+# 精排模型：onnx 是 265.91 MiB，超过 GitHub 单文件 100 MiB 硬限制 → 切 95 MiB 分片入库，
+# 运行时由 src/assets.js 的 checkRerankModel 自动拼回（实测合并后 sha256 逐字节一致）。
+!models/bge-reranker-base/
+!models/bge-reranker-base/**
+# 重组产物不入库：它由 .partN 生成，且 265 MB，进库既超限又重复。
+models/bge-reranker-base/onnx/model_int8.onnx
+models/bge-reranker-base/onnx/*.reassembling
 
 # 诊断/实验脚本（一次性分析用，含调试语料；插件运行不依赖，不入库）
 scripts/

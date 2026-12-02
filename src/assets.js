@@ -389,11 +389,93 @@ async function downloadFile(url, target, { timeoutMs = 60000, fetchImpl = fetch 
  * **完整性校验由 ensureRerankModel 负责**（它在 existing.ok 后用 sha256File 逐个比对，
  * 默认 verify=true）。若将来需要本函数也校验，必须改成 async 并同步更新两个调用点。
  */
-export function checkRerankModel({ modelDir } = {}) {
+/**
+ * 分片文件的命名：`<原文件名>.part1` / `.part2` / ...
+ *
+ * 为什么要分片：精排模型 onnx 是 **265.91 MiB**，而 GitHub 单文件硬限制是 100 MiB
+ * （超过直接拒绝 push）。所以入库时切成 95 MiB 一片，运行时在这里自动拼回来。
+ * 实测：3 片合并后 sha256 与原文件**逐字节一致**
+ * （2059d8ef0b6e935b4845e11b38c9af9e9e2e7b91f69fc99efe03254e0a7da8d3）。
+ */
+export function rerankShardPaths(modelDir, fileName) {
+  const out = [];
+  for (let i = 1; i <= 64; i += 1) {
+    const p = path.join(modelDir, fileName + ".part" + i);
+    let size = -1;
+    try { size = fs.statSync(p).size; } catch { break }
+    if (size <= 0) break;
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * 把分片拼回原文件（仅在原文件缺失/大小不符时执行）。
+ *
+ * 设计取舍：
+ * - **幂等**：原文件已存在且大小正确 → 直接返回，不做任何 IO；
+ * - **原子**：先写 `<file>.reassembling`，校验通过才 rename，避免断电留下半截文件；
+ * - **只认大小、不认 sha256**：与 checkRerankModel 的职责划分一致
+ *   （完整性校验由 ensureRerankModel 负责，它会调 sha256File）。
+ *   这里多算一次 265 MB 的哈希会让冷启动慢 ~1s，不值得。
+ *
+ * @returns {{ok: boolean, written: boolean, reason?: string}}
+ */
+function reassembleShards({ modelDir, fileName, expectedSize, logger = {} }) {
+  const target = path.join(modelDir, fileName);
+  if (statSize(target) === expectedSize) return { ok: true, written: false };
+  const shards = rerankShardPaths(modelDir, fileName);
+  if (shards.length === 0) return { ok: true, written: false, reason: "no-shards" };
+  const total = shards.reduce((sum, p) => sum + (statSize(p) || 0), 0);
+  if (total !== expectedSize) {
+    // 分片不全（可能正在被别的进程写）→ 不拼，交给上层按「缺失」处理
+    return { ok: true, written: false, reason: "shards-incomplete(" + total + "/" + expectedSize + ")" };
+  }
+  const tmp = target + ".reassembling";
+  try {
+    const fd = fs.openSync(tmp, "w");
+    try {
+      for (const shard of shards) {
+        // 用固定 8 MiB 缓冲流式追加，避免一次性把 265 MB 读进内存
+        const buf = Buffer.allocUnsafe(8 * 1024 * 1024);
+        const src = fs.openSync(shard, "r");
+        try {
+          for (;;) {
+            const n = fs.readSync(src, buf, 0, buf.length, null);
+            if (n <= 0) break;
+            fs.writeSync(fd, buf, 0, n);
+          }
+        } finally { fs.closeSync(src) }
+      }
+    } finally { fs.closeSync(fd) }
+    if (statSize(tmp) !== expectedSize) {
+      try { fs.unlinkSync(tmp) } catch {}
+      return { ok: false, written: false, reason: "reassembled-size-mismatch" };
+    }
+    fs.renameSync(tmp, target);
+    logger.info?.("[assets] 已从分片重组精排模型:", fileName);
+    return { ok: true, written: true };
+  } catch (error) {
+    try { fs.unlinkSync(tmp) } catch {}
+    logger.warn?.("[assets] 分片重组失败:", String(error?.message || error));
+    return { ok: false, written: false, reason: "reassemble-error" };
+  }
+}
+
+export function checkRerankModel({ modelDir, logger } = {}) {
   if (!modelDir) return { ok: false, missing: ["modelDir"], modelDir: null };
   const missing = [];
   for (const file of RERANK_MODEL.files) {
-    if (statSize(path.join(modelDir, file.name)) !== file.size) missing.push(file.name);
+    const size = statSize(path.join(modelDir, file.name));
+    if (size === file.size) continue;
+    // 修复（v0.9.15）：精排 onnx 太大（265.91 MiB）无法整文件入库，
+    // 库里放的是 .partN 分片 → 这里自动拼回。只在“大小不符”时尝试，
+    // 命中分片且拼成功就算 ok（完整性仍由 ensureRerankModel 的 sha256 把关）。
+    if (size === -1 || size === undefined) {
+      const done = reassembleShards({ modelDir, fileName: file.name, expectedSize: file.size, logger });
+      if (done.ok && statSize(path.join(modelDir, file.name)) === file.size) continue;
+    }
+    missing.push(file.name);
   }
   return { ok: missing.length === 0, missing, modelDir };
 }
