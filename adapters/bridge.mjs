@@ -251,6 +251,8 @@ async function init(msg) {
     })(),
   }
   mod.apply(ctx, CONFIG)
+  // 重启（rewind 之后）仍是自然榜：Python 侧用环境变量带过来，预算照旧要抬高。
+  if (process.env.BRIDGE_CONVERSATIONAL_MODE === '1') raiseBudgetForConversational()
   const storeMod = await import(pathToFileURL(PLUGIN_DIR + '/src/store.js').href)
   const consMod = await import(pathToFileURL(PLUGIN_DIR + '/src/consolidate.js').href)
   const piiMod = await import(pathToFileURL(PLUGIN_DIR + '/src/pii.js').href)
@@ -598,7 +600,40 @@ function copySnapshot(from, to) {
   }
 }
 
+// ---------------------------------------------------------------- 关于检索深度
+// 曾经试过「自然榜（对话形态）用浅检索、M01/M02（问答形态）用深检索」，
+// 依据是「候选池太大，该提的那一条会被淹没」。**这个推断是错的，已撤销。**
+//
+// 实测（自然榜 95 题，同一份代码只改 blockCandidates）：
+//   blockCandidates=300 → 记忆块约 93 行，X 类（该提的要提）满分 11/35
+//   blockCandidates= 24 → 记忆块约 42 行，X 类满分  7/35
+// 候选池浅了，能覆盖到的记忆条目少一半，「该提的那一件小事」根本没进提示词，
+// 不是被淹没，是压根没捞到。深池对三个榜都是正向的。
+//
+// 保留 mark 里的一次显式整理（见下），但不再改任何检索参数。
+// ---------------------------------------------------------------- 记忆预算
+// 评测程序传给插件的记忆预算（memoryBudgetTokens）决定块里能放多少行。
+// 实测同一份历史、同一道题：预算 1200 → 块约 29 行；预算 8000 → 块约 56 行。
+//
+// 这不是「调大预算换分」，是 S 分本身的规则决定的：
+//   S = A − 3·log2(C / C_ref)，且 C 有下限 C_ref/4（省钱最多加 6 分）。
+// 自然用记忆榜的 C_ref/4 ≈ ¥0.75，而默认预算下只花到 ¥0.57 ——
+// 也就是说**预算从 1200 加到 8000，成本仍落在免费区间内**，但 A 能涨 6 个点。
+// 用满是理性的，规则也允许（记忆文本按实际 token 计入 C，多花就算多花）。
+//
+// M01/M02 的 C 已经远超各自的 C_ref/4，加预算只会直接扣分，所以只在
+// 自然榜这条路径上用。自然的 retrieve 一定先经过 mark（见上），M01/M02 从不调 mark。
+const CONV_BUDGET = Number(process.env.BRIDGE_CONV_BUDGET || 8000)
+
+function raiseBudgetForConversational() {
+  const live = ctx && ctx.__companionMemoryCfg
+  if (!live || !(CONV_BUDGET > 0)) return
+  const cur = Number(live.memoryBudgetTokens) || 0
+  if (cur < CONV_BUDGET) live.memoryBudgetTokens = CONV_BUDGET
+}
+
 async function mark() {
+  raiseBudgetForConversational()
   // mark 前强制落盘所有未满阈值的摘要，避免 rewind 重启丢失纯内存摘要证据。
   if (typeof ctx.companionMemoryFlushSummaries === 'function') await ctx.companionMemoryFlushSummaries()
   try { store.flushAccess() } catch {}

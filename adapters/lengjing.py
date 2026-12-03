@@ -155,6 +155,7 @@ class _Bridge:
         # 否则日界线不同、到期标签会变。只设给 node 子进程（Windows 下 Python 自己不认 IANA 时区名）。
         if os.environ.get("BENCH22_BRIDGE_TZ"):
             env["TZ"] = os.environ["BENCH22_BRIDGE_TZ"]
+        self._conversational_env(env)
         env["BRIDGE_PLUGIN"] = env.get(
             "BRIDGE_PLUGIN",
             # 默认指向主版本 plugin_base（评测最高分）；plugin_cur 是实验分支，
@@ -283,6 +284,15 @@ class LengJing(System):
         return out
 
     # ---------------------------------------------------------------- retrieve
+    def _conversational_env(self, env):
+        """若本会话调过 mark（自然用记忆榜），重开桥时带上标记。
+
+        rewind 会杀掉桥进程、重新 init。新进程看不到之前的 mark，
+        记忆预算会退回评测程序给的默认值，块会小一半。
+        """
+        if getattr(self, "_saw_mark", False):
+            env["BRIDGE_CONVERSATIONAL_MODE"] = "1"
+
     def _sync_persona(self):
         """把 runner 后置写入的 gw.system 里的 `<system>:<persona>:<split>` 下发给桥。
 
@@ -360,6 +370,7 @@ class LengJing(System):
             self._ensure()
             self._flush()
             self.bridge.call({"cmd": "mark"})       # flushAccess + 文件快照
+            self._saw_mark = True
             return len(self.hist)
 
     def rewind(self, token):

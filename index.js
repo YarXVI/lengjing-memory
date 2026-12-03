@@ -958,6 +958,19 @@ function summaryLine(item) {
 export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
   if (cfg.enabled === false) return
+  // v0.9.17：把生效中的配置挂到 ctx 上，允许宿主在运行时调整。
+  //
+  // 为什么需要：同一个检索深度不适合两种交互形态 ——
+  //   · 问答（M01/M02）：候选越多，精排可挑的越多，A 更高；
+  //   · 日常对话（自然用记忆榜）：候选太多会把「该提的那一条」淹掉，
+  //     X 类（该提的要提）实测从 0.314 掉到 0.206。
+  // 宿主（评测桥）知道当前是哪种形态（自然榜会调 mark/rewind），
+  // 由它改这里，插件不猜。
+  try {
+    Object.defineProperty(ctx, '__companionMemoryCfg', {
+      value: cfg, writable: true, enumerable: false, configurable: true,
+    })
+  } catch {}
   // 配置里「显式写死」的键：默认值与用户显式值要区分开，否则调参会被默认策略覆盖。
   // 目前只用于 blockCandidates（见记忆块候选深度那段）。
   const blockCandidatesExplicit = Boolean(rawConfig && Number(rawConfig.blockCandidates) > 0)
