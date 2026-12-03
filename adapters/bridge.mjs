@@ -236,6 +236,12 @@ async function init(msg) {
     // 维护改由 exam-node 的显式 consolidate 与插件自身的阈值触发来完成。
     consolidateOnStart: false,
     debug: false,
+    // v0.9.16：以下三项此前只写在评测命令行的 BRIDGE_CFG 里，
+    // 干净检出跑的是 0/false —— 与自报成绩的配置不一致。现固化为默认。
+    // rawK：原话检索通道取前 4 条（见下方 rawLoad 的说明，M02 实测 36.2 → 45.6）。
+    rawK: 4,
+    rawKAuto: 'off',
+    promptBudgetAuto: true,
     ...(msg.config || {}),
     // 评测侧临时覆盖插件参数（不改插件本体）。用于 A/B：BRIDGE_CFG='{"rerankPoolSize":12}'
     ...(() => {
