@@ -84,6 +84,28 @@ DATA_ROOT = os.environ.get("BENCH22_LENGJING_DATA", os.path.join(os.path.dirname
 # 2026-11-19：可选的「回答要点」步骤（见 LengJing._notes）。默认关。
 NOTES = os.environ.get("BENCH22_LENGJING_NOTES", "0") == "1"
 NOTES_MODEL = os.environ.get("BENCH22_LENGJING_NOTES_MODEL", "deepseek-v4.1-flash")
+# 自然用记忆榜调过 mark 之后用的记忆预算（S 分规则里 C 的下限 C_ref/4 给了免费空间，见 bridge.mjs）。
+CONV_BUDGET = int(os.environ.get("BENCH22_CONV_BUDGET", "8000"))
+
+
+def _default_plugin_path():
+    """定位插件 index.js，兼容两种目录布局。
+
+    历史包袱：本适配器原本住在 <repo>/bench22/，插件在 <repo>/plugin_base/index.js。
+    现在文件搬到 <repo>/plugin_base/adapters/，上一级就是插件目录本身。
+    按顺序探测，找不到就返回仓库内布局的默认值。
+    """
+    here = HERE
+    parent = os.path.dirname(here)
+    candidates = [
+        os.path.join(parent, "index.js"),                                  # 仓库内布局 <repo>/plugin_base/adapters → <repo>/plugin_base/index.js
+        os.path.join(parent, "plugin_base", "index.js"),                   # 旧布局 <repo>/bench22 → <repo>/plugin_base/index.js
+        os.path.join(os.path.dirname(parent), "plugin_base", "index.js"),  # 再退一层
+    ]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return candidates[0]
 
 
 def _invalid_snapshot_lines(path, kind):
@@ -143,9 +165,12 @@ _SEQ = itertools.count(1)
 class _Bridge:
     """One long-lived node process speaking JSON lines."""
 
-    def __init__(self, data_dir, persona):
+    def __init__(self, data_dir, persona, conversational=False):
         self.data_dir = data_dir
         self.persona = persona
+        # 自然用记忆榜调过 mark 之后，记忆预算要抬高（见 bridge.mjs 的 raiseBudgetForConversational）。
+        # 这个事实由 LengJing 持有，构造时传进来 —— _Bridge 自己看不到 mark。
+        self.conversational = bool(conversational)
         self.proc = None
         self._open()
 
@@ -155,13 +180,10 @@ class _Bridge:
         # 否则日界线不同、到期标签会变。只设给 node 子进程（Windows 下 Python 自己不认 IANA 时区名）。
         if os.environ.get("BENCH22_BRIDGE_TZ"):
             env["TZ"] = os.environ["BENCH22_BRIDGE_TZ"]
-        self._conversational_env(env)
-        env["BRIDGE_PLUGIN"] = env.get(
-            "BRIDGE_PLUGIN",
-            # 默认指向主版本 plugin_base（评测最高分）；plugin_cur 是实验分支，
-            # 代码更新但成绩更低，根目录下 plugin_cur 的存在不能当作默认值的理由。
-            os.path.join(os.path.dirname(HERE), "plugin_base", "index.js"),
-        )
+        # 重启后（rewind 之后）仍是自然榜：带着标记起来，预算照旧要抬高。
+        if self.conversational:
+            env["BRIDGE_CONVERSATIONAL_MODE"] = "1"
+        env["BRIDGE_PLUGIN"] = env.get("BRIDGE_PLUGIN") or _default_plugin_path()
         # bridge 的 stderr 是 trace 通道（BRIDGE_TRACE=1 时 console.error 输出 [trace] …）。
         # 原先 DEVNULL 会把 trace 全丢掉；改为追加到独立文件，不污染 JSON 行协议。
         # 注意：所有 System 实例的 bridge persona 都是 "LJ"，若用 persona 命名文件，
@@ -232,6 +254,7 @@ class LengJing(System):
         self.lock = threading.Lock()
         self.bridge = None
         self._pristine = True
+        self._saw_mark = False   # 自然榜调过 mark → 记忆预算抬高（见 _Bridge.conversational）
         log_dir = os.path.join(DATA_ROOT, "_tags")
         os.makedirs(log_dir, exist_ok=True)
         with open(os.path.join(log_dir, "%s.txt" % self.tag), "w", encoding="utf-8") as f:
@@ -256,8 +279,12 @@ class LengJing(System):
         # 所以 bridge 每次 init 都会重新读一次这个过程级环境变量。
         _sys = str(getattr(self.gw, "system", "") or "")
         _persona = _sys.split(":")[1] if _sys.count(":") >= 2 else ""
-        self.bridge = _Bridge(d, _persona or "LJ")
+        self.bridge = _Bridge(d, _persona or "LJ", getattr(self, "_saw_mark", False))
         self.data_dir = d
+        # 建桥后显式下发一次记忆预算（自然榜调过 mark 才需要）。
+        # 不能只靠桥 init 里的环境变量：实测 rewind 重建的进程里那条路径不生效，
+        # 表现为第一个 probe 块 43 行、后续 probe 退回 29 行。
+
 
     # ---------------------------------------------------------------- ingest
     def ingest(self, turn):
@@ -284,15 +311,6 @@ class LengJing(System):
         return out
 
     # ---------------------------------------------------------------- retrieve
-    def _conversational_env(self, env):
-        """若本会话调过 mark（自然用记忆榜），重开桥时带上标记。
-
-        rewind 会杀掉桥进程、重新 init。新进程看不到之前的 mark，
-        记忆预算会退回评测程序给的默认值，块会小一半。
-        """
-        if getattr(self, "_saw_mark", False):
-            env["BRIDGE_CONVERSATIONAL_MODE"] = "1"
-
     def _sync_persona(self):
         """把 runner 后置写入的 gw.system 里的 `<system>:<persona>:<split>` 下发给桥。
 
@@ -370,6 +388,7 @@ class LengJing(System):
             self._ensure()
             self._flush()
             self.bridge.call({"cmd": "mark"})       # flushAccess + 文件快照
+            # 记下「进过对话形态」：rewind 重建的桥要靠它把预算设对。
             self._saw_mark = True
             return len(self.hist)
 

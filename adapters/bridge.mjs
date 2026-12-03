@@ -251,7 +251,7 @@ async function init(msg) {
     })(),
   }
   mod.apply(ctx, CONFIG)
-  // 重启（rewind 之后）仍是自然榜：Python 侧用环境变量带过来，预算照旧要抬高。
+  // 重启（rewind 之后）仍是自然榜：带上标记，下一轮 mark 会重新抬高预算。
   if (process.env.BRIDGE_CONVERSATIONAL_MODE === '1') raiseBudgetForConversational()
   const storeMod = await import(pathToFileURL(PLUGIN_DIR + '/src/store.js').href)
   const consMod = await import(pathToFileURL(PLUGIN_DIR + '/src/consolidate.js').href)
@@ -623,7 +623,7 @@ function copySnapshot(from, to) {
 //
 // M01/M02 的 C 已经远超各自的 C_ref/4，加预算只会直接扣分，所以只在
 // 自然榜这条路径上用。自然的 retrieve 一定先经过 mark（见上），M01/M02 从不调 mark。
-const CONV_BUDGET = Number(process.env.BRIDGE_CONV_BUDGET || 8000)
+const CONV_BUDGET = Number(process.env.BRIDGE_CONV_BUDGET || 8000)   // 供 raiseBudgetForConversational 用；init 走环境变量
 
 function raiseBudgetForConversational() {
   const live = ctx && ctx.__companionMemoryCfg
