@@ -1086,6 +1086,28 @@ export function apply(ctx, rawConfig) {
     return changed ? out : extra
   }
 
+  /**
+   * 把查询文本换成**不可还原的摘要**，用于日志。
+   *
+   * 为什么：评测规则里「考题不得进入系统」。此前 7 处 dlog 把 `query.slice(0, 24)`
+   * 直接写进 debug/plugin.log —— 那是考卷原文，且 dlog 不看 debug 开关、无条件落盘。
+   * 即使我们从不读回日志，这依然构成「题目进入系统」，是必须堵掉的。
+   *
+   * 保留可诊断性：长度 + FNV-1a 短 hash。要看「两次检索是不是同一个 query」够用了，
+   * 但还原不出原文。需要看原文时显式设 CM_LOG_QUERY=1（仅本地调试）。
+   */
+  const logQueryDigest = (text) => {
+    const value = String(text ?? '')
+    if (process.env.CM_LOG_QUERY === '1') return value.slice(0, 24)
+    if (!value) return ''
+    let hash = 0x811c9dc5
+    for (let i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i)
+      hash = Math.imul(hash, 0x01000193) >>> 0
+    }
+    return '#' + hash.toString(36) + '/' + value.length
+  }
+
   const dlog = (ev, extra = {}) => {
     try {
       mkdirSync(join(dataDir, 'debug'), { recursive: true })
@@ -1327,10 +1349,25 @@ export function apply(ctx, rawConfig) {
       // since 取上一版画像的材料截止点（profileItemCount 之前写入的条目）。
       // 用 createdAt 而不是条目数：条目数会被删除/遗忘改变，时间戳不会倒退。
       const since = prev ? Number(prev.createdAt) || 0 : 0
+      // 修复（v0.9.16）：记账头的 system 必须与评测 runner 统计 C 时用的 key 一致。
+      //
+      // 病灶：此前写死 `systemTag: 'lengjing'`，而 runner.py 的 C 只汇总
+      //   `system == "<system>:<persona>:<split>"`（实测是 `lengjing:M01:dev`）。
+      // 于是画像这一次 chat 调用落进 `system="lengjing"`，**整笔不进 C**。
+      // 实测 v918_m01：画像 27 次调用 / ¥0.2166 全部漏记，summary 里 system_calls=¥0。
+      //
+      // 现在按同样的格式拼：<system>:<persona>:<split>，缺任一项就退化成 'lengjing'。
+      // 适配器下发的完整 system 优先（桥的 setSystem 命令写入）；
+      // 退路：persona+split 拼；再退：'lengjing'。
+      const benchSystem = String(process.env.BENCH22_LENGJING_SYSTEM || '')
+      const benchPersona = String(process.env.BENCH22_LENGJING_PERSONA || '')
+      const benchSplit = String(process.env.BENCH22_LENGJING_SPLIT || 'dev')
+      const systemTag = benchSystem
+        || (benchPersona ? 'lengjing:' + benchPersona + ':' + benchSplit : 'lengjing')
       const generated = await generateProfileWithGateway({
         baseUrl,
         runTag: String(process.env.BENCH22_LENGJING_RUN || ''),
-        systemTag: 'lengjing',
+        systemTag,
         tag: 'profile',
         apiKey: String(cfg.profileGatewayApiKey || process.env.OPENAI_API_KEY || ''),
         model: String(cfg.profileModel || 'deepseek-v4.1-flash'),
@@ -1812,7 +1849,7 @@ export function apply(ctx, rawConfig) {
                 if (covered / raw.length >= 0.8) {
                   raw = reorderHitsByIds(raw, cachedOrder.ids, cachedOrder.scores)
                   reusedOrder = true
-                  dlog('rerank-reuse', { query: queryText.slice(0, 24), covered, total: raw.length })
+                  dlog('rerank-reuse', { query: logQueryDigest(queryText), covered, total: raw.length })
                 }
               }
             } catch {}
@@ -3120,7 +3157,7 @@ export function apply(ctx, rawConfig) {
             topN: head.length,
             timeoutMs: rerankTimeoutOf(),
           })
-          dlog('rerank', { query: String(queryText).slice(0, 24), n: head.length })
+          dlog('rerank', { query: logQueryDigest(queryText), n: head.length })
           return [...ranked, ...tail]
         } finally {
           release()
@@ -3243,7 +3280,7 @@ export function apply(ctx, rawConfig) {
         rememberRerankOrder(text, ranked
           .map((hit) => (hit?.item?.id ? { id: hit.item.id, score: hit.rerankScore } : null))
           .filter(Boolean))
-        dlog('rerank-order-sync', { query: text.slice(0, 24), n: ranked.length })
+        dlog('rerank-order-sync', { query: logQueryDigest(text), n: ranked.length })
         return true
       } catch (err) {
         dlog('rerank-prep-sync-error', { error: String(err?.message || err).slice(0, 160) })
@@ -3303,7 +3340,7 @@ export function apply(ctx, rawConfig) {
             rememberRerankOrder(current, ranked
         .map((hit) => (hit?.item?.id ? { id: hit.item.id, score: hit.rerankScore } : null))
         .filter(Boolean))
-            dlog('rerank-order', { query: current.slice(0, 24), n: ranked.length })
+            dlog('rerank-order', { query: logQueryDigest(current), n: ranked.length })
           }
         } catch (err) {
           dlog('rerank-prep-error', { error: String(err?.message || err).slice(0, 160) })
@@ -4929,9 +4966,9 @@ export function apply(ctx, rawConfig) {
                 }
                 if (rebuilt.length === cached.ids.length) {
                   blockHits = rebuilt
-                  dlog('retrieval-cache-hit', { q: String(query).slice(0, 24), n: rebuilt.length })
+                  dlog('retrieval-cache-hit', { q: logQueryDigest(query), n: rebuilt.length })
                 } else {
-                  dlog('retrieval-cache-stale', { q: String(query).slice(0, 24), cached: cached.ids.length, alive: rebuilt.length })
+                  dlog('retrieval-cache-stale', { q: logQueryDigest(query), cached: cached.ids.length, alive: rebuilt.length })
                 }
               }
             } catch (err) {
@@ -4955,7 +4992,7 @@ export function apply(ctx, rawConfig) {
             })
             if (retrievalCache) {
               try {
-                dlog('retrieval-cache-miss', { q: String(query).slice(0, 24), n: blockHits.length })
+                dlog('retrieval-cache-miss', { q: logQueryDigest(query), n: blockHits.length })
                 retrievalCache.set(query, cacheIdentity, {
                   ids: blockHits.map((hit) => hit?.item?.id).filter(Boolean),
                   scores: blockHits.map((hit) => Number(hit?.score) || 0),
